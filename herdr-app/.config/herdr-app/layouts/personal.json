@@ -70,7 +70,7 @@
                     "width": 1,
                     "color": "#eeeeef12"
                   },
-                  "radius": 10,
+                  "radius": 3,
                   "gap": 8,
                   "lone": true
                 }
