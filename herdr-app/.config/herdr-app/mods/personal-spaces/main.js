@@ -67,7 +67,8 @@ function tabRows(space, byTab) {
     const items = data?.panes ?? [];
     const lead = items.find(p => p.program?.agent) ?? items.find(p => p.focused) ?? items[0];
     const program = lead?.program;
-    const title = tab.named ? tab.name : lead?.name || (program?.shell ? "Terminal" : program?.name || lead?.title || "Terminal");
+    const automatic = program?.shell ? (program.name || "shell").toLowerCase() : program?.name || lead?.title || "Terminal";
+    const title = tab.named ? tab.name : lead?.name || automatic;
     counts.set(title, (counts.get(title) ?? 0) + 1);
     rows.push({ tab, space, title, program, branch: lead?.branch ?? space.branch, status, active, agents: data?.agents ?? [] });
   }
@@ -76,10 +77,11 @@ function tabRows(space, byTab) {
 }
 
 function programIcon(program, t) {
+  const box = h_flex().size(ICON_SLOT).flex_none().rounded(5).items_center().justify_center();
+  if (program?.key === "program") return box.bg(t.foreground + "10").text_color(t.muted).child(art("terminal").size(13));
   const icon = program?.icon;
   const glyph = !icon ? art("terminal").size(13) : program.tint ? svg(icon).size(13) : image(icon).size(14);
-  return h_flex().size(ICON_SLOT).flex_none().rounded(5).items_center().justify_center()
-    .text_color(program?.color ?? t.muted).when(Boolean(program?.tile), el => el.bg(program.tile))
+  return box.text_color(program?.color ?? t.muted).when(Boolean(program?.tile), el => el.bg(program.tile))
     .child(glyph);
 }
 
