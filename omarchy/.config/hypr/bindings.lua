@@ -32,6 +32,9 @@ o.rebind("SUPER + SHIFT + S", "Screenshot", "omarchy-capture-screenshot")
 -- o.bind("SUPER + H", nil, "voxtype record toggle")
 -- o.bind("SUPER + PERIOD", nil, "omarchy-shell shell toggle omarchy.emojis")
 
+-- Keep Left Alt + Right Alt available for layout switching.
+hl.unbind("ALT + Alt_R")
+
 -- Dictation keys from before Alt + Space and Right Alt became the defaults.
 -- Remove these lines to give the keys back to applications.
 if o.dictation_installed and o.dictation_installed() then
