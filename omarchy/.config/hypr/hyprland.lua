@@ -22,6 +22,35 @@ require("hypr.bindings")
 require("hypr.looknfeel")
 require("hypr.autostart")
 
+-- Apply a subtle window rim and Hello's shadows across themes.
+local active_rim = { colors = { "rgba(ffffff2e)", "rgba(ffffff0d)" }, angle = 90 }
+local inactive_rim = "rgba(ffffff14)"
+
+hl.config({
+  general = {
+    border_size = 1,
+    col = {
+      active_border = active_rim,
+      inactive_border = inactive_rim,
+    },
+  },
+  group = {
+    col = {
+      border_active = active_rim,
+      border_inactive = inactive_rim,
+    },
+  },
+  decoration = {
+    shadow = {
+      enabled = true,
+      range = 16,
+      render_power = 3,
+      color = "rgba(00000055)",
+      color_inactive = "rgba(00000033)",
+    },
+  },
+})
+
 -- Toggle config flags dynamically.
 require("default.hypr.toggles")
 
