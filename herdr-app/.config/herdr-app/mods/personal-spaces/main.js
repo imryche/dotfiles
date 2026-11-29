@@ -123,6 +123,8 @@ export default class Sidebar extends View {
         const command = await nextCommand();
         if (command === "next") this.navigate(1);
         if (command === "prev") this.navigate(-1);
+        if (command === "agent-next") this.navigateAgent(1);
+        if (command === "agent-prev") this.navigateAgent(-1);
       }
     });
   }
@@ -137,6 +139,25 @@ export default class Sidebar extends View {
     this.drag = null;
     if (target.tab !== active) run("tab.select", { id: target.tab });
     this.scroll.scroll_to_item(target.index);
+  }
+
+  navigateAgent(step) {
+    const focus = focused();
+    const byTab = tabDetails();
+    const order = spaces().flatMap(space => space.tabs.flatMap(tab => {
+      const list = byTab.get(tab.id)?.agents ?? [];
+      // A shell or mod pane still gives the cycle a starting position.
+      return tab.id === focus?.tab && !list.some(a => a.address === focus.terminal)
+        ? [{ address: focus.terminal }, ...list] : list;
+    }));
+    if (step < 0) order.reverse();
+    const from = order.findIndex(a => a.address === focus?.terminal);
+    for (let n = 1; n <= order.length; n++) {
+      const agent = order[(from + n) % order.length];
+      if (!(rank[agent.status] > rank.idle)) continue;
+      if (agent.address !== focus?.terminal) run("agent.focus", { terminal: agent.address });
+      break;
+    }
   }
 
   refreshMachines(cx) {

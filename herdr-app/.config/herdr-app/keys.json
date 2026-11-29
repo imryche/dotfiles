@@ -82,7 +82,9 @@
   },
   "layout:personal": {
     "alt-n": "personal-spaces.next",
-    "alt-p": "personal-spaces.prev"
+    "alt-p": "personal-spaces.prev",
+    "ctrl-alt-n": "personal-spaces.agent-next",
+    "ctrl-alt-p": "personal-spaces.agent-prev"
   },
   "terminal": {
     "ctrl-backspace": "send:\u0017",
