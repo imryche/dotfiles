@@ -229,7 +229,20 @@ install_sqlite() {
 
 configure_sqlite() { stow_dotfiles sqlite; }
 
-configure_pi() { stow_dotfiles pi; }
+configure_pi() {
+    stow_dotfiles pi
+    local settings="$HOME/.pi/agent/settings.json" input=/dev/null updated
+    [[ ! -f "$settings" ]] || input="$settings"
+
+    # Keep the custom web tools and the rest of the Omarchy extensions.
+    updated=$(jq -es '
+        (first // {}) | .extensions |= ((. // []) as $existing | $existing + ([
+            "-extensions/omarchy/extensions/web-fetch.ts",
+            "-extensions/omarchy/extensions/web-search.ts"
+        ] - $existing))
+    ' "$input") || return
+    (umask 077; printf '%s\n' "$updated" > "$settings")
+}
 
 configure_mcp() { stow_dotfiles mcp; }
 
