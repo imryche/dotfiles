@@ -1,0 +1,14 @@
+{
+  "name": "agy-google-search-console",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/gsc.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "googleapis": "^160.0.0",
+    "zod": "^3.25.0"
+  }
+}

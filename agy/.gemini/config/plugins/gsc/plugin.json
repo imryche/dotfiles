@@ -1,0 +1,10 @@
+{
+  "name": "gsc",
+  "displayName": "Google Search Console",
+  "version": "1.0.0",
+  "description": "Read-only Google Search Console tools for allowlisted properties.",
+  "suggestedPrompts": [
+    "Check my Google Search Console setup status",
+    "List my Google Search Console properties"
+  ]
+}

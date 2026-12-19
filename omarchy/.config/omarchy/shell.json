@@ -27,6 +27,9 @@
           "lifeExpectancy": 92
         },
         {
+          "id": "omarchy.elsewhen"
+        },
+        {
           "id": "omarchy.weather"
         },
         {
@@ -36,9 +39,6 @@
       "right": [
         {
           "id": "omarchy.tray"
-        },
-        {
-          "id": "omadrop"
         },
         {
           "id": "omarchy.tailscale"
@@ -65,7 +65,8 @@
           "id": "omarchy.monitor"
         },
         {
-          "id": "omarchy.power"
+          "id": "omarchy.power",
+          "showPercentage": false
         }
       ]
     }

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gsc": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/server.ts"]
+    }
+  }
+}
