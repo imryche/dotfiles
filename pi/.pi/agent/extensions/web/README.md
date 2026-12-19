@@ -21,6 +21,19 @@ Fetch output includes the resolved source URL, title and available author/date m
 
 Both tools report output truncation and save the complete text to a temporary file. The 15-second network deadline covers DNS, redirects and downloading. Cancellation is checked between extraction stages, but synchronous HTML parsing/Defuddle cannot be interrupted mid-stage; this is not a hard extraction timeout.
 
+### Omarchy
+
+Omarchy also ships `web_search` and `web_fetch`. Pi refuses to start if both copies load. To keep this extension and Omarchy's footer and backdrop, merge these exclusions into `~/.pi/agent/settings.json`, preserving any existing `extensions` entries:
+
+```json
+{
+  "extensions": [
+    "-extensions/omarchy/extensions/web-fetch.ts",
+    "-extensions/omarchy/extensions/web-search.ts"
+  ]
+}
+```
+
 ## Tests
 
 Run `npm ci` then `npm test` here (Node 22.15+). Tests cover URL/IP restrictions, DNS pinning, cancellation, download limits, redirect handling, real Defuddle extraction, cleaned fallback, source metadata, Brave parsing/deduplication, caching and errors, and truncation notice/file wiring. Redirect tests inject transport responses while running the actual redirect loop; they do not make real network requests. A local transport integration test connects to an explicit IP for a nonexistent hostname and checks Host preservation, gzip decoding and manual redirects. Pi registration/UI imports are stubbed by `../test-support/loader.mjs`; no API key or external network is required.
