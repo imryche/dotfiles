@@ -1,7 +1,7 @@
 // One navigation row per tab. Spaces supply context, agents supply status.
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, closeOverlay, focused, hc, layout, machines, nextCommand, openOverlay, panes, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, focused, hc, layout, machines, nextCommand, openOverlay, panes, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 
 const art = name => svg(`mods/workspace-chrome/${name}.svg`);
 const ITEM_GAP = 3;
@@ -14,6 +14,8 @@ const ICON_SLOT = 19;
 const STATUS_SLOT = 16;
 const CHROME_ICON_SIZE = 18;
 const TOOL_SIZE = 26;
+const GIT_FALLBACK = 15000;
+const GIT_AT_ONCE = 4;
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const statusName = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 const urgency = (a, b) => (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a;
@@ -70,7 +72,7 @@ function tabRows(space, byTab) {
     const automatic = program?.shell ? (program.name || "shell").toLowerCase() : program?.name || lead?.title || "Terminal";
     const title = tab.named ? tab.name : lead?.name || automatic;
     counts.set(title, (counts.get(title) ?? 0) + 1);
-    rows.push({ tab, space, title, program, branch: lead?.branch ?? space.branch, status, active, agents: data?.agents ?? [] });
+    rows.push({ tab, space, title, program, branch: lead?.branch ?? space.branch, cwd: lead?.cwd ?? space.folder ?? null, status, active, agents: data?.agents ?? [] });
   }
   for (const row of rows) if (!row.tab.named && counts.get(row.title) > 1) row.title += ` ${row.tab.index}`;
   return rows;
@@ -91,6 +93,17 @@ function indicator(status, t) {
     .text_size(10).font_bold().flex().items_center().justify_center().child("!");
   if (status === "done") return div().size(6).rounded(3).bg(t.done);
   return div();
+}
+
+function unpushed(id, ahead, t, size = 12) {
+  const tip = `${ahead} unpushed ${ahead === 1 ? "commit" : "commits"}`;
+  return div().id(`unpushed-${id}`).flex().items_center().justify_center()
+    .text_color(t.dim).opacity(0.8).tooltip(tip)
+    .child(svg("mods/personal-spaces/arrow-up.svg").size(size));
+}
+
+function gitKey(machine, cwd) {
+  return cwd ? JSON.stringify([machine ?? null, cwd]) : null;
 }
 
 function trailing(element) {
@@ -118,8 +131,20 @@ export default class Sidebar extends View {
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.scroll = ScrollHandle.new();
     this.navigation = [];
+    this.git = {};
+    this.checked = {};
+    this.unsure = new Set();
+    this.pending = new Set();
+    this.watching = new Map();
+    this.busy = {};
+    this.ready = {};
+    this.refreshing = false;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
+    if (!checking()) {
+      this.checkGit(cx);
+      cx.timer.every(1000, cx => this.checkGit(cx));
+    }
     cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
@@ -169,6 +194,135 @@ export default class Sidebar extends View {
         if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter(m => !m.temporary);
       } catch {}
       cx.notify();
+    });
+  }
+
+  aheadOf(row) {
+    const key = gitKey(row.space?.machine, row.cwd);
+    return key ? (this.git[key]?.ahead ?? 0) : 0;
+  }
+
+  checkGit(cx) {
+    const now = Date.now();
+    const byTab = tabDetails();
+    const keys = new Set();
+    const keyByPane = new Map();
+    for (const space of spaces()) {
+      for (const row of tabRows(space, byTab)) {
+        const key = gitKey(space.machine, row.cwd);
+        if (!key) continue;
+        keys.add(key);
+        for (const pane of byTab.get(row.tab.id)?.panes ?? []) keyByPane.set(pane.pane, key);
+      }
+    }
+    for (const k of Object.keys(this.git)) if (!keys.has(k)) {
+      delete this.git[k];
+      delete this.checked[k];
+      this.unsure.delete(k);
+    }
+    const repos = new Set(Object.values(this.git).filter(Boolean).map(g => g.repo));
+    for (const [repo, pending] of this.watching) if (!repos.has(JSON.stringify([null, repo]))) {
+      this.watching.delete(repo);
+      pending.cancel();
+    }
+    const due = new Set([...keys].filter(k => !(k in this.git)));
+    const busy = {};
+    for (const p of panes()) {
+      if (!p.terminal) continue;
+      busy[p.pane] = p.status === "working" || !(p.program?.shell || p.program?.agent);
+      if (this.busy[p.pane] && !busy[p.pane]) {
+        const key = keyByPane.get(p.pane);
+        const repo = key ? this.git[key]?.repo : null;
+        if (key) due.add(key);
+        if (repo) for (const k of keys) if (this.git[k]?.repo === repo) due.add(k);
+      }
+    }
+    this.busy = busy;
+    for (const m of machines()) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      this.ready[m.name] = ready;
+    }
+    if (window()?.active) {
+      for (const k of keys) {
+        const asks = this.git[k] || this.unsure.has(k);
+        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > GIT_FALLBACK) due.add(k);
+      }
+    }
+    if (due.size) this.refreshGit(due, cx);
+  }
+
+  refreshGit(keys, cx) {
+    for (const key of keys) this.pending.add(key);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async cx => {
+      let changed = false;
+      while (this.pending.size) {
+        const batch = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(GIT_AT_ONCE, batch.length) }, async () => {
+          while (next < batch.length) {
+            if (await this.checkOneGit(batch[next++], cx)) changed = true;
+          }
+        }));
+      }
+      this.refreshing = false;
+      if (changed) cx.notify();
+    });
+  }
+
+  async checkOneGit(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    const prev = this.git[key]?.ahead ?? 0;
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      const [common, counts] = await Promise.all([
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on, timeout: 5000 }),
+        exec("git", ["rev-list", "--count", "@{upstream}..HEAD"], { cwd, on, timeout: 5000 }),
+      ]);
+      if (common.code !== 0) {
+        if (!/not a git repository/i.test(common.stderr)) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+        } else {
+          this.git[key] = null;
+        }
+        return (this.git[key]?.ahead ?? 0) !== prev;
+      }
+      const repo = common.stdout.trim();
+      const ahead = counts.code === 0 ? (Number(counts.stdout.trim()) || 0) : 0;
+      this.git[key] = { repo: JSON.stringify([on, repo]), ahead };
+      if (!on) this.watchRepo(repo, cx);
+      return ahead !== prev;
+    } catch {
+      this.git[key] ??= null;
+      this.unsure.add(key);
+      return false;
+    }
+  }
+
+  watchRepo(repo, cx) {
+    if (this.watching.has(repo)) return;
+    const pending = watchFolder(repo);
+    this.watching.set(repo, pending);
+    cx.spawn(async cx => {
+      let current = pending;
+      try {
+        for (;;) {
+          await current;
+          if (this.watching.get(repo) !== current) return;
+          const mine = JSON.stringify([null, repo]);
+          const keys = Object.keys(this.git).filter(k => this.git[k]?.repo === mine);
+          if (!keys.length) break;
+          this.refreshGit(keys, cx);
+          current = watchFolder(repo);
+          this.watching.set(repo, current);
+        }
+      } catch {}
+      if (this.watching.get(repo) === current) this.watching.delete(repo);
     });
   }
 
@@ -271,17 +425,18 @@ export default class Sidebar extends View {
 
   startDrag(rows, i, e, cx) {
     const { space, tab } = rows[i];
+    const wasMoving = Boolean(this.drag?.moving);
     this.drag = null;
     if (tab && e.click_count === 2) { run("tab.rename", { id: tab.id }); cx.notify(); return; }
     this.drag = { rows, i, machine: space.machine ?? null, start: e.position.y,
       origin: e.bounds.y - i * PITCH, scroll: this.scroll.offset().y, delta: 0, target: i };
-    cx.notify();
+    if (wasMoving) cx.notify();
   }
 
   trackDrag(e, cx, release = false) {
     const d = this.drag;
     if (!d || d.settling) return;
-    if (!release && e.pressed_button !== "left") { this.drag = null; cx.notify(); return; }
+    if (!release && e.pressed_button !== "left") { this.drag = null; if (d.moving) cx.notify(); return; }
     const dy = e.position.y - d.start;
     const scroll = this.scroll.offset().y - d.scroll;
     const y = e.position.y - d.origin + scroll;
@@ -289,6 +444,7 @@ export default class Sidebar extends View {
     const inside = local.x >= 0 && local.x < e.bounds.width && local.y >= 0 && local.y < e.bounds.height
       && y >= 0 && y < d.rows.length * PITCH - ITEM_GAP;
     const target = inside ? Math.floor((y + ITEM_GAP / 2) / PITCH) : -1;
+    const wasMoving = Boolean(d.moving);
     d.moving ||= Math.abs(dy) >= 4;
     d.delta = dy + scroll;
     d.target = target;
@@ -303,8 +459,10 @@ export default class Sidebar extends View {
         else if (to?.tab && target !== d.i) run("tab.move", { id: from.tab.id, index: to.tab.index });
         cx.timer.after(240, cx => { if (this.drag === d) { this.drag = null; cx.notify(); } });
       }
+      cx.notify();
+    } else if (d.moving || wasMoving) {
+      cx.notify();
     }
-    cx.notify();
   }
 
   dragList(d, render, currentRows, t) {
@@ -342,7 +500,11 @@ export default class Sidebar extends View {
     const { tab, space, title, program, branch, status, active } = row;
     const id = `tab-${tab.id}`;
     const hovered = this.hovered.has(id);
-    const context = [title, space.name, branch && branch !== space.name && branch, statusName[status]].filter(Boolean).join("\n");
+    const hasStatus = status === "working" || status === "blocked" || status === "done";
+    const ahead = hasStatus ? 0 : this.aheadOf(row);
+    const unpushedText = ahead > 0 ? `${ahead} unpushed ${ahead === 1 ? "commit" : "commits"}` : null;
+    const context = [title, space.name, branch && branch !== space.name && branch, statusName[status], unpushedText].filter(Boolean).join("\n");
+    const statusEl = hasStatus ? indicator(status, t) : ahead > 0 ? unpushed(tab.id, ahead, t, collapsed ? 10 : 12) : div();
     return h_flex().id(id).relative().h(ROW_HEIGHT).flex_none().rounded_full().items_center()
       .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
       .when(collapsed, el => el.justify_center())
@@ -356,8 +518,8 @@ export default class Sidebar extends View {
       .when(!collapsed, el => el
         .child(div().flex_1().min_w(0).truncate().text_color(active || status === "blocked" ? t.foreground : t.muted).child(title))
         .child(div().min_w(0).max_w("35%").truncate().text_right().text_size(11.5).text_color(t.dim).opacity(0.88).child(space.name))
-        .child(trailing(indicator(status, t))))
-      .when(collapsed && status !== "idle" && Boolean(status), el => el.child(div().absolute().right(3).top(3).child(indicator(status, t))));
+        .child(trailing(statusEl)))
+      .when(collapsed && (hasStatus || ahead > 0), el => el.child(div().absolute().right(3).top(3).child(statusEl)));
   }
 
   machineGroup(name, groups, state, t, collapsed, multiMachine, rim) {
@@ -411,7 +573,7 @@ export default class Sidebar extends View {
         .child(h_flex().w(ICON_SLOT).flex_none().items_center().justify_center().child(art("folder").size(14)))
         .when(!collapsed, el => el.child(div().truncate().child(space.name)));
     };
-    if (this.drag?.machine === name) {
+    if (this.drag?.moving && this.drag.machine === name) {
       items.push({ element: this.dragList(this.drag, render, rows, t), slots: rows.map(row => row.tab?.id) });
     } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
       .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx)) }));
