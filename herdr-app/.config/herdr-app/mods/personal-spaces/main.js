@@ -1,5 +1,5 @@
 // One navigation row per tab. Spaces supply context, agents supply status.
-import { View, div, image, svg } from "gpui-kit";
+import { Background, PathBuilder, View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, hc, layout, machines, nextCommand, openOverlay, panes, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 
@@ -113,6 +113,66 @@ function trailing(element) {
 function fade(id, on, color, duration) {
   return div().id(id).absolute().inset_0().bg(color)
     .opacity(on ? 1 : 0).transition("opacity", { duration, easing: "ease-out" });
+}
+
+const GLASS_RECT = PathBuilder.fill()
+  .move_to("0%", "0%").line_to("100%", "0%")
+  .line_to("100%", "100%").line_to("0%", "100%")
+  .close().build();
+
+const pillPaths = new Map();
+function pillPath(w, h) {
+  const width = Math.max(h, Math.round(w));
+  const key = `${width}x${h}`;
+  if (!pillPaths.has(key)) {
+    const r = h / 2;
+    const k = r * 0.5522847498;
+    pillPaths.set(key, PathBuilder.fill()
+      .move_to(r, 0)
+      .line_to(width - r, 0)
+      .cubic_bezier_to(width, r, width - r + k, 0, width, r - k)
+      .cubic_bezier_to(width - r, h, width, r + k, width - r + k, h)
+      .line_to(r, h)
+      .cubic_bezier_to(0, r, r - k, h, 0, r + k)
+      .cubic_bezier_to(r, 0, 0, r - k, r - k, 0)
+      .close()
+      .build());
+  }
+  return pillPaths.get(key);
+}
+
+const rgb = hex => (hex?.length === 9 ? hex.slice(0, 7) : hex) ?? "#000000";
+const withAlpha = (hex, aa) => `${rgb(hex)}${aa}`;
+
+function glassHighlight(side, color, peak) {
+  const from = withAlpha(color, "00");
+  const to = withAlpha(color, peak);
+  const angle = side === "left" ? 90 : 270;
+  return globalThis.window.paint_path(GLASS_RECT, Background.linear_gradient(angle, from, to).color_space("oklab"))
+    .absolute().top(0).bottom(0).w("50%")
+    .when(side === "left", el => el.left(0))
+    .when(side === "right", el => el.right(0));
+}
+
+function glassPill(id, on, t, pillWidth, { held = false, rim = null, duration = 130 } = {}) {
+  const fg = rgb(t.foreground);
+  const chrome = rgb(t.chrome);
+  const inset = ROW_HEIGHT / 2;
+  // Subtle volume on the active pill; gentle translucent glass when dragged over other rows.
+  const topSheen = held ? withAlpha(fg, "1a") : withAlpha(fg, "17");
+  const bottomShade = held ? withAlpha(fg, "10") : withAlpha(fg, "12");
+  const borderColor = held ? withAlpha(fg, "1c") : (rim?.color && rim.width > 0 ? (t[rim.color] ?? rim.color) : withAlpha(fg, "12"));
+  const borderWidth = held ? 1 : (rim?.width > 0 ? rim.width : 1);
+  return div().id(id).absolute().inset_0().rounded_full()
+    .opacity(on ? 1 : 0).transition("opacity", { duration, easing: "ease-out" })
+    .when(held, el => el.bg(withAlpha(chrome, "66")))
+    .child(globalThis.window.paint_path(pillPath(pillWidth, ROW_HEIGHT), Background.linear_gradient(180, topSheen, bottomShade).color_space("oklab"))
+      .absolute().inset_0())
+    // Faint top highlight for a whisper of glass thickness
+    .child(div().absolute().top(1).left(inset).right(inset).h(1)
+      .child(glassHighlight("left", fg, held ? "1a" : "0e"))
+      .child(glassHighlight("right", fg, held ? "1a" : "0e")))
+    .child(div().absolute().inset_0().rounded_full().border(borderWidth).border_color(borderColor));
 }
 
 export default class Sidebar extends View {
@@ -465,7 +525,7 @@ export default class Sidebar extends View {
     }
   }
 
-  dragList(d, render, currentRows, t) {
+  dragList(d, render, currentRows, t, pillWidth) {
     const { rows, i, target } = d;
     const source = rows[i].space.id, dest = rows[target]?.space.id;
     const group = dest != null && dest !== source;
@@ -488,15 +548,16 @@ export default class Sidebar extends View {
         const slide = held && !d.settling ? 0 : (order.indexOf(n) - n) * PITCH - follow;
         return div().id(`track-${key}`).absolute().left(0).right(0).top(n * PITCH + follow).h(ROW_HEIGHT)
           .child(div().id(`slide-${key}`).absolute().left(0).right(0).top(slide).h(ROW_HEIGHT).spring("top", SLIDE)
-            .when(held, el => el.bg(t.raised).rounded_full().shadow_sm().cursor_grabbing())
-            .child(render(row).when(Boolean(d.settling), el => el.on_mouse_down("left", (e, cx) => {
+            .when(held, el => el.rounded_full().shadow_sm().cursor_grabbing()
+              .child(glassPill(`held-${key}`, true, t, pillWidth, { held: true, duration: 90 })))
+            .child(render(row, held).when(Boolean(d.settling), el => el.on_mouse_down("left", (e, cx) => {
               const index = currentRows.findIndex(r => (r.tab?.id ?? r.space.id) === key);
               if (index >= 0) this.startDrag(currentRows, index, e, cx);
             }))));
       }));
   }
 
-  row(row, t, collapsed, rim) {
+  row(row, t, collapsed, rim, pillWidth, held = false) {
     const { tab, space, title, program, branch, status, active } = row;
     const id = `tab-${tab.id}`;
     const hovered = this.hovered.has(id);
@@ -509,20 +570,19 @@ export default class Sidebar extends View {
       .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
       .when(collapsed, el => el.justify_center())
       .when(!collapsed, el => el.px(TAB_INSET).gap(7))
-      .when(!this.drag?.moving, el => el.cursor_pointer().when(collapsed, icon => icon.tooltip(context)))
+      .when(!this.drag?.moving && collapsed, el => el.tooltip(context))
       .on_mouse_down("right", () => openOverlay({ mod: "personal-spaces", kind: "popup", width: 244, props: { rowMenu: tab.id, space: space.id } }))
-      .child(fade(`selected-${id}`, active, t.selected ?? t.raised, 130).rounded_full()
-        .when(rim?.color && rim.width > 0, el => el.border(rim.width).border_color(t[rim.color] ?? rim.color)))
-      .when(!this.drag?.moving, el => el.child(fade(`hover-${id}`, hovered, t.foreground + "0d", hovered ? 100 : 150).rounded_full()))
+      .when(!held, el => el.child(glassPill(`selected-${id}`, active, t, pillWidth, { rim, duration: 130 })))
+      .when(collapsed && !this.drag?.moving, el => el.child(fade(`hover-${id}`, hovered && !active, t.foreground + "0a", hovered ? 100 : 150).rounded_full()))
       .child(programIcon(program, t))
       .when(!collapsed, el => el
-        .child(div().flex_1().min_w(0).truncate().text_color(active || status === "blocked" ? t.foreground : t.muted).child(title))
+        .child(div().flex_1().min_w(0).truncate().text_color(active || (hovered && !this.drag?.moving) || status === "blocked" ? t.foreground : t.muted).child(title))
         .child(div().min_w(0).max_w("35%").truncate().text_right().text_size(11.5).text_color(t.dim).opacity(0.88).child(space.name))
         .child(trailing(statusEl)))
       .when(collapsed && (hasStatus || ahead > 0), el => el.child(div().absolute().right(3).top(3).child(statusEl)));
   }
 
-  machineGroup(name, groups, state, t, collapsed, multiMachine, rim) {
+  machineGroup(name, groups, state, t, collapsed, multiMachine, rim, pillWidth) {
     const id = name ?? "local";
     const repair = this.reconnecting[name];
     const machine = this.machines.find(m => m.name === name) ?? repair?.machine;
@@ -540,7 +600,7 @@ export default class Sidebar extends View {
     const ink = el => el.text_color(t.muted).opacity(hovered ? 1 : 0.65)
       .transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" });
     const heading = h_flex().id(headingId).h(28).flex_none().gap(7).rounded(7).items_center().text_size(13).text_color(t.dim)
-      .cursor_pointer().on_click(toggle)
+      .on_click(toggle)
       .on_hover((on, cx) => { on ? this.hovered.add(headingId) : this.hovered.delete(headingId); cx.notify(); })
       .when(collapsed, el => el.justify_center())
       .when(!collapsed, el => el.pl(TAB_INSET).pr(LIST_INSET).when(!folded, heading => heading.mb(8 - ITEM_GAP)))
@@ -559,12 +619,12 @@ export default class Sidebar extends View {
     if (rebuilding && !collapsed) {
       items.push({ element: h_flex().px(8).gap(6).items_center().text_size(11.5).text_color(t.dim)
         .child(div().flex_1().truncate().child(repair?.error || "Machine replaced"))
-        .child(div().id(`reconnect-${id}`).cursor_pointer().text_color(t.foreground).on_click((_e, cx) => this.reconnect(machine, cx)).child(repair?.busy ? "Connecting…" : "Connect")) });
+        .child(div().id(`reconnect-${id}`).text_color(t.foreground).on_click((_e, cx) => this.reconnect(machine, cx)).child(repair?.busy ? "Connecting…" : "Connect")) });
       return items;
     }
     const rows = groups.flatMap(({ space, rows }) => space.tabs.length ? rows : [{ space }]);
-    const render = row => {
-      if (row.tab) return this.row(row, t, collapsed, rim);
+    const render = (row, held = false) => {
+      if (row.tab) return this.row(row, t, collapsed, rim, pillWidth, held);
       const { space } = row;
       return h_flex().id(`empty-space-${space.id}`).h(ROW_HEIGHT).gap(7).items_center().rounded(12).text_color(t.muted)
         .when(collapsed, el => el.justify_center()).when(!collapsed, el => el.px(TAB_INSET))
@@ -574,7 +634,7 @@ export default class Sidebar extends View {
         .when(!collapsed, el => el.child(div().truncate().child(space.name)));
     };
     if (this.drag?.moving && this.drag.machine === name) {
-      items.push({ element: this.dragList(this.drag, render, rows, t), slots: rows.map(row => row.tab?.id) });
+      items.push({ element: this.dragList(this.drag, render, rows, t, pillWidth), slots: rows.map(row => row.tab?.id) });
     } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
       .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx)) }));
     const note = loading ? "Loading…" : offline ? (machine?.state ?? "Offline").replace(/_/g, " ") : items.length === 1 ? "No open tabs" : null;
@@ -590,6 +650,7 @@ export default class Sidebar extends View {
     const root = layout();
     const width = findNode(root, "sidebar")?.size?.px ?? 268;
     const collapsed = width < 160;
+    const pillWidth = width - 2 * (collapsed ? 3 : LIST_INSET);
     const rim = findNode(root, "main")?.content?.pane?.focus;
     const allSpaces = spaces();
     const states = new Map(machines().map(m => [m.name, m.layout]));
@@ -605,7 +666,7 @@ export default class Sidebar extends View {
       const mine = allSpaces.filter(s => (s.machine ?? null) === name).sort((a, b) => a.index - b.index);
       const groups = mine.map(space => ({ space, rows: tabRows(space, byTab) }));
       order.push(...groups.flatMap(({ rows }) => rows.flatMap(row => row.agents.filter(a => a.depth === 0).map(a => a.address))));
-      for (const { element, tab, slots = [tab] } of this.machineGroup(name, groups, states.get(name), t, collapsed, remote.size > 0, rim)) {
+      for (const { element, tab, slots = [tab] } of this.machineGroup(name, groups, states.get(name), t, collapsed, remote.size > 0, rim, pillWidth)) {
         for (const id of slots) {
           if (id) this.navigation.push({ tab: id, index: slot });
           slot++;
@@ -616,7 +677,7 @@ export default class Sidebar extends View {
     setAgentOrder(order);
     const toolbar = (id, label, icon, action, iconSize = CHROME_ICON_SIZE) => {
       const hovered = this.hovered.has(id);
-      return h_flex().id(id).relative().size(TOOL_SIZE).rounded(6).items_center().justify_center().cursor_pointer()
+      return h_flex().id(id).relative().size(TOOL_SIZE).rounded(6).items_center().justify_center()
         .text_color(t.muted).hover(el => el.text_color(t.foreground)).tooltip(label).on_click(action)
         .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
         .child(fade(`hover-${id}`, hovered, t.foreground + "0d", hovered ? 100 : 150).rounded(6))
