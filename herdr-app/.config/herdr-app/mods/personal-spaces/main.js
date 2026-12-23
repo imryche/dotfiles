@@ -21,6 +21,38 @@ const statusName = { blocked: "Needs you", done: "Done", working: "Working", idl
 const urgency = (a, b) => (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a;
 const statusOf = status => status === "error" ? "blocked" : status;
 const addMenu = () => openOverlay({ mod: "personal-spaces", kind: "popup", width: 210, props: { newMenu: true } });
+const GENERIC_STATUS = /^(?:working|thinking|idle|done|ready|waiting|blocked|running|loading|needs you|waiting for input|permission needed)\.?$/i;
+
+// Drops leading status glyphs/spinners and Codex's "[ ! ] " / "[ . ] " mark from OSC titles.
+const cleanOscTitle = s => (s ?? "")
+  .replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "")
+  .trim();
+
+const cleanReportMsg = s => (s ?? "")
+  .replace(/\s+/g, " ")
+  .replace(/^#+\s+/, "")
+  .replace(/[`*_~]+/g, "")
+  .trim();
+
+function tellingOscTitle(raw, lead) {
+  const live = cleanOscTitle(raw);
+  if (!live) return null;
+  const stripped = (raw ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "");
+  // Skip bare paths ("~/foo") and shell auto-titles ending with a path ("agy --flags ~/dotfiles").
+  const isPath = /^[~/]|^[A-Za-z]:\\/.test(stripped) || /\s+(?:~(?:\/\S*)?|\/\S+|[A-Za-z]:\\\S*)$/.test(live);
+  if (isPath || live.includes("@")) return null;
+  const program = lead?.program;
+  if (live === lead?.terminal || live === program?.name || live.toLowerCase() === program?.key?.toLowerCase()) return null;
+  if (GENERIC_STATUS.test(live)) return null;
+  return live;
+}
+
+function usefulReportMsg(raw, program) {
+  const msg = cleanReportMsg(raw);
+  if (!msg || GENERIC_STATUS.test(msg)) return null;
+  if (msg === program?.name || msg.toLowerCase() === program?.key?.toLowerCase()) return null;
+  return msg;
+}
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -33,6 +65,7 @@ function findNode(node, id) {
 function tabDetails() {
   const byTab = new Map();
   const byParent = new Map();
+  const byTerminal = new Map();
   const liveAgents = agents();
   const addresses = new Set(liveAgents.map(a => a.address));
   const get = id => {
@@ -42,7 +75,9 @@ function tabDetails() {
   for (const p of panes()) get(p.tab).panes.push(p);
   for (const a of liveAgents) get(a.tab).agents.push({ ...a, depth: 0 });
   for (const terminal of terminals()) {
-    if (terminal.state !== "live" || !terminal.parent || addresses.has(terminal.address)) continue;
+    if (terminal.state !== "live") continue;
+    byTerminal.set(terminal.address, terminal);
+    if (!terminal.parent || addresses.has(terminal.address)) continue;
     if (!byParent.has(terminal.parent)) byParent.set(terminal.parent, []);
     byParent.get(terminal.parent).push(terminal);
   }
@@ -55,10 +90,10 @@ function tabDetails() {
     }
     data.agents = data.agents.flatMap(addChildren);
   }
-  return byTab;
+  return { byTab, byTerminal };
 }
 
-function tabRows(space, byTab) {
+function tabRows(space, byTab, byTerminal = null, agentTitles = null) {
   const rows = [];
   const counts = new Map();
   for (const tab of [...space.tabs].sort((a, b) => a.index - b.index)) {
@@ -69,8 +104,17 @@ function tabRows(space, byTab) {
     const items = data?.panes ?? [];
     const lead = items.find(p => p.program?.agent) ?? items.find(p => p.focused) ?? items[0];
     const program = lead?.program;
-    const automatic = program?.shell ? (program.name || "shell").toLowerCase() : program?.name || lead?.title || "Terminal";
-    const title = tab.named ? tab.name : lead?.name || automatic;
+    const term = lead?.terminal ? byTerminal?.get(lead.terminal) : null;
+    const report = term?.report;
+    const reportMsg = program?.agent ? usefulReportMsg(report?.msg, program) : null;
+    const working = (report?.state ?? term?.status) === "working";
+    const cachedTitle = program?.agent && lead?.terminal ? agentTitles?.[lead.terminal] : null;
+    const oscTitle = tellingOscTitle(lead?.title, lead);
+    const liveTitle = program?.agent
+      ? (working ? reportMsg : null) || cachedTitle || oscTitle
+      : oscTitle;
+    const automatic = program?.shell ? (program.name || "shell").toLowerCase() : program?.name || "Terminal";
+    const title = tab.named ? tab.name : lead?.name || liveTitle || automatic;
     counts.set(title, (counts.get(title) ?? 0) + 1);
     rows.push({ tab, space, title, program, branch: lead?.branch ?? space.branch, cwd: lead?.cwd ?? space.folder ?? null, status, active, agents: data?.agents ?? [] });
   }
@@ -188,6 +232,11 @@ export default class Sidebar extends View {
     this.machines = [];
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
+    this.agentTitles = {};
+    try {
+      const saved = JSON.parse(localStorage.getItem("tab.agentTitles") ?? "{}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) this.agentTitles = saved;
+    } catch {}
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.scroll = ScrollHandle.new();
     this.navigation = [];
@@ -230,7 +279,7 @@ export default class Sidebar extends View {
 
   navigateAgent(step) {
     const focus = focused();
-    const byTab = tabDetails();
+    const { byTab } = tabDetails();
     const order = spaces().flatMap(space => space.tabs.flatMap(tab => {
       const list = byTab.get(tab.id)?.agents ?? [];
       // A shell or mod pane still gives the cycle a starting position.
@@ -264,7 +313,7 @@ export default class Sidebar extends View {
 
   checkGit(cx) {
     const now = Date.now();
-    const byTab = tabDetails();
+    const { byTab } = tabDetails();
     const keys = new Set();
     const keyByPane = new Map();
     for (const space of spaces()) {
@@ -447,7 +496,7 @@ export default class Sidebar extends View {
     const tab = group?.tabs.find(tab => tab.id === p.rowMenu);
     if (!tab) return div();
     const spaceMenu = () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: group.id } } });
-    const list = tabDetails().get(tab.id)?.agents ?? [];
+    const list = tabDetails().byTab.get(tab.id)?.agents ?? [];
     const items = [
       ["square-pen", "Rename tab", () => run("tab.rename", { id: tab.id })],
       ["plus", "New tab in this space", () => run("tab.new", { space: group.id })],
@@ -642,6 +691,32 @@ export default class Sidebar extends View {
     return items;
   }
 
+  syncAgentTitles(byTab, byTerminal) {
+    let changed = false;
+    const activeAgents = new Set();
+    for (const data of byTab.values()) {
+      for (const pane of data.panes) {
+        if (!pane.terminal || !pane.program?.agent) continue;
+        activeAgents.add(pane.terminal);
+        const term = byTerminal.get(pane.terminal);
+        const report = term?.report;
+        if ((report?.state ?? term?.status) !== "working") continue;
+        const msg = usefulReportMsg(report?.msg, pane.program);
+        if (msg && this.agentTitles[pane.terminal] !== msg) {
+          this.agentTitles[pane.terminal] = msg;
+          changed = true;
+        }
+      }
+    }
+    for (const addr of Object.keys(this.agentTitles)) {
+      if (!activeAgents.has(addr)) {
+        delete this.agentTitles[addr];
+        changed = true;
+      }
+    }
+    if (changed && !checking()) localStorage.setItem("tab.agentTitles", JSON.stringify(this.agentTitles));
+  }
+
   render() {
     const t = theme();
     const p = props();
@@ -655,7 +730,8 @@ export default class Sidebar extends View {
     const allSpaces = spaces();
     const states = new Map(machines().map(m => [m.name, m.layout]));
     const remote = new Set([...allSpaces.map(s => s.machine), ...this.machines.map(m => m.name), ...states.keys(), ...Object.keys(this.reconnecting)].filter(Boolean));
-    const byTab = tabDetails();
+    const { byTab, byTerminal } = tabDetails();
+    this.syncAgentTitles(byTab, byTerminal);
     const order = [];
     const items = [];
     this.navigation = [];
@@ -664,7 +740,7 @@ export default class Sidebar extends View {
     for (const name of [null, ...[...remote].sort()]) {
       if (items.length) { items.push(div().h(13 - 2 * ITEM_GAP).flex_none()); slot++; }
       const mine = allSpaces.filter(s => (s.machine ?? null) === name).sort((a, b) => a.index - b.index);
-      const groups = mine.map(space => ({ space, rows: tabRows(space, byTab) }));
+      const groups = mine.map(space => ({ space, rows: tabRows(space, byTab, byTerminal, this.agentTitles) }));
       order.push(...groups.flatMap(({ rows }) => rows.flatMap(row => row.agents.filter(a => a.depth === 0).map(a => a.address))));
       for (const { element, tab, slots = [tab] } of this.machineGroup(name, groups, states.get(name), t, collapsed, remote.size > 0, rim, pillWidth)) {
         for (const id of slots) {
