@@ -106,12 +106,13 @@ function tabRows(space, byTab, byTerminal = null, agentTitles = null) {
     const program = lead?.program;
     const term = lead?.terminal ? byTerminal?.get(lead.terminal) : null;
     const report = term?.report;
+    const reportTitle = program?.agent ? usefulReportMsg(report?.title, program) : null;
     const reportMsg = program?.agent ? usefulReportMsg(report?.msg, program) : null;
     const working = (report?.state ?? term?.status) === "working";
     const cachedTitle = program?.agent && lead?.terminal ? agentTitles?.[lead.terminal] : null;
     const oscTitle = tellingOscTitle(lead?.title, lead);
     const liveTitle = program?.agent
-      ? (working ? reportMsg : null) || cachedTitle || oscTitle
+      ? reportTitle || (working ? reportMsg : null) || cachedTitle || oscTitle
       : oscTitle;
     const automatic = program?.shell ? (program.name || "shell").toLowerCase() : program?.name || "Terminal";
     const title = tab.named ? tab.name : lead?.name || liveTitle || automatic;
@@ -711,8 +712,9 @@ export default class Sidebar extends View {
         activeAgents.add(pane.terminal);
         const term = byTerminal.get(pane.terminal);
         const report = term?.report;
-        if ((report?.state ?? term?.status) !== "working") continue;
-        const msg = usefulReportMsg(report?.msg, pane.program);
+        const working = (report?.state ?? term?.status) === "working";
+        const msg = usefulReportMsg(report?.title, pane.program)
+          || (working ? usefulReportMsg(report?.msg, pane.program) : null);
         if (msg && this.agentTitles[pane.terminal] !== msg) {
           this.agentTitles[pane.terminal] = msg;
           changed = true;
