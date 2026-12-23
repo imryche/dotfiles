@@ -131,11 +131,22 @@ function programIcon(program, t) {
     .child(glyph);
 }
 
-function indicator(status, t) {
-  if (status === "working") return art("spinner").size(11).text_color(t.working).spin(900);
+const THINKING_PEARL = "#e2d8c5";
+
+function indicator(status, t, key = "working") {
+  if (status === "working") {
+    return div().relative().size(15).flex().items_center().justify_center()
+      .child(div().id(`work-halo-${key}`).absolute().rounded_full().bg(`${THINKING_PEARL}44`)
+        .size(12)
+        .loop("opacity", { from: 0.12, to: 0.86, period: 1850, easing: "ease-in-out" })
+        .loop("width", { from: 7, to: 13, period: 1850, easing: "ease-in-out" })
+        .loop("height", { from: 7, to: 13, period: 1850, easing: "ease-in-out" }))
+      .child(div().id(`work-core-${key}`).size(5).rounded_full().bg(THINKING_PEARL)
+        .loop("opacity", { from: 0.62, to: 1.0, period: 1850, easing: "ease-in-out" }));
+  }
   if (status === "blocked") return div().size(14).rounded(4).bg(t.blocked + "26").text_color(t.blocked)
     .text_size(10).font_bold().flex().items_center().justify_center().child("!");
-  if (status === "done") return div().size(6).rounded(3).bg(t.done);
+  if (status === "done") return div().size(5).rounded_full().bg(t.ansi2 ?? t.done);
   return div();
 }
 
@@ -525,7 +536,7 @@ export default class Sidebar extends View {
           .on_click(() => choose(action))
           .child(agent ? programIcon(agent.program, t) : art(icon).size(13).flex_none().text_color(t.muted))
           .child(div().flex_1().min_w(0).truncate().child(label))
-          .when(Boolean(agent), el => el.child(indicator(agent.status, t)))
+          .when(Boolean(agent), el => el.child(indicator(agent.status, t, `menu-${agent.address}`)))
           .when(agent?.depth === 0, el => el.child(div().id(`agent-pin-${agent.address}`).p(4).rounded(4).text_color(agent.pinned ? t.accent : t.dim)
             .hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip(agent.pinned ? "Unpin agent" : "Pin agent")
             .on_click((_e, cx) => { cx.stop_propagation(); run("terminal.pin", { terminal: agent.address, pinned: !agent.pinned }); })
@@ -614,7 +625,7 @@ export default class Sidebar extends View {
     const ahead = hasStatus ? 0 : this.aheadOf(row);
     const unpushedText = ahead > 0 ? `${ahead} unpushed ${ahead === 1 ? "commit" : "commits"}` : null;
     const context = [title, space.name, branch && branch !== space.name && branch, statusName[status], unpushedText].filter(Boolean).join("\n");
-    const statusEl = hasStatus ? indicator(status, t) : ahead > 0 ? unpushed(tab.id, ahead, t, collapsed ? 10 : 12) : div();
+    const statusEl = hasStatus ? indicator(status, t, `${held ? "held-" : ""}${tab.id}`) : ahead > 0 ? unpushed(tab.id, ahead, t, collapsed ? 10 : 12) : div();
     return h_flex().id(id).relative().h(ROW_HEIGHT).flex_none().rounded_full().items_center()
       .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
       .when(collapsed, el => el.justify_center())
@@ -661,7 +672,7 @@ export default class Sidebar extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: name ?? "" }); }).child(art("plus").size(11))))
         .when(folded, el => {
           const status = groups.flatMap(group => group.rows).reduce((top, row) => urgency(top, row.status), null);
-          return el.child(trailing(indicator(status, t)));
+          return el.child(trailing(indicator(status, t, `machine-${id}`)));
         }));
     const items = [{ element: heading }];
     if (folded) return items;
