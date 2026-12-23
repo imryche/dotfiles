@@ -1,7 +1,8 @@
-# Hello: Omarchy and pi
+# Hello: Omarchy, Herdr, and pi
 
-Hello is a Solitude-derived dark theme with restrained silver window borders,
-a colorful `hello` wallpaper, and red/green diff colors.
+Hello is a Solitude-derived dark theme with a unified cool-slate monochrome
+ramp, restrained window borders, a colorful `hello` wallpaper, and balanced
+rose/sage diff colors.
 
 ## Files
 
@@ -16,6 +17,10 @@ The `omarchy` Stow package contains:
   that plugin is not included in this package.
 - `.config/omarchy/branding/screensaver.txt`: the centered text-art `hello`
   screensaver. Branding is desktop-wide, not theme-specific.
+
+The existing `herdr-app` package sets `"theme": "omarchy"` in
+`.config/herdr-app/settings.json` so Herdr Desktop tracks the generated
+`~/.config/herdr-app/themes/omarchy.json` palette automatically.
 
 The existing `pi` package contains `.pi/agent/themes/hello.json`. This is a
 standalone pi theme with neutral interface/panel colors and colored additions
@@ -60,12 +65,14 @@ not regenerate this standalone pi theme.
 ## Current appearance
 
 - Window borders: 1 logical px.
-- Active border: `#85888C` → `#5E6165`, 90-degree gradient, alpha `e6` (~90%).
-- Inactive border: `#343638`, alpha `e6` (~90%).
-- Shared border tokens in `colors.toml` match `hyprland.lua`, including gradient
-  direction and alpha, so generated shell borders use the same treatment.
-  The legacy solid `active_border_color` token matches the lighter gradient stop.
-- `shell.popups.toml` gives bar flyouts the same gradient with a 1 px outline,
+- Theme active/inactive borders (`themes/hello/hyprland.lua` and `colors.toml`):
+  `#85888C` → `#5E6165` (90-degree gradient, alpha `e6`) active, `#343638`
+  (alpha `e6`) inactive; shared shell border tokens use this treatment.
+- Desktop-wide Hyprland override (`.config/hypr/hyprland.lua`): translucent
+  white rim `rgba(ffffff2e)` → `rgba(ffffff0d)` (90 deg) active,
+  `rgba(ffffff14)` inactive, and frosted-glass blur (`size 12`, `passes 6`,
+  `brightness 0.6`, `noise 0.03`, `vibrancy 0.0`, browsers excluded).
+- `shell.popups.toml` gives bar flyouts the theme's gradient with a 1 px outline,
   replacing their default 2 px borders.
 - `shell.menu.toml` sets the menu outline to 1 px, preserving its existing colors.
   Clipboard and emoji menus share this styling.
@@ -73,11 +80,20 @@ not regenerate this standalone pi theme.
   their existing gradient and colors.
 - Corners: rounding 8, rounding power 2.
 - Gaps: inner 3, outer 6.
-- Blur: enabled, size 9, passes 3 (browsers excluded).
 - Shadows: range 16, render power 3, black alpha `55` active / `33` inactive.
-- Regular ANSI red: `#D98080`; regular ANSI green: `#A6BE8C`.
-- Bright red/green retain Solitude's original colors.
-- Pi additions/removals use the regular green/red without tinting tool panels.
+- Surface ramp: `#080a0b` (`darker_background`) → `#0c0e10` (`dark_background`)
+  → `#101315` (`background`) → `#171c1f` (`lighter_background`) → `#343d41`
+  (`selection`).
+- Neutral slate ladder (`H ≈ 236°`): `#6f767b` (`muted` / `dark_foreground`),
+  `#798186` (`accent` / `blue`), `#868d93` (`cyan`), `#9ea4a8` (`magenta`),
+  `#b1b7ba` (`light_foreground`), `#bcc0c3` (`yellow`), `#cacccc`
+  (`foreground`), `#dcdfe1` (`bright_foreground` / cursor); all `bright_*`
+  variants sit strictly brighter than their regular counterparts.
+- Equalized diff red/green: regular red `#de8e8d` / bright red `#f29f9e`;
+  regular green `#9cb583` / bright green `#accb8e`.
+- `btop.theme` and `pi/.pi/agent/themes/hello.json` are synced to the balanced
+  palette; pi keeps neutral tool panels and uses `#9cb583` / `#de8e8d` for
+  additions and removals.
 
 Edit the theme's `colors.toml` or `hyprland.lua`, then reapply:
 
