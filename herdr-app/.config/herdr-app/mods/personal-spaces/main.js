@@ -823,9 +823,10 @@ export default class Sidebar extends View {
           cx.notify();
         })
         .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
-        .child(div().flex_1().min_w(0).truncate().font_family("Geist").font_medium().text_size(11.5)
-          .text_color(t.dim).opacity(0.85)
-          .child(spFolded && rows.length ? `${space.name}  (${rows.length})` : space.name))
+        .child(div().id(`${spId}-label`).flex_1().min_w(0).truncate().font_family("Geist").font_semibold().text_size(11.5)
+          .text_color(t.muted).opacity(spHovered ? 1 : 0.68)
+          .transition("opacity", { duration: spHovered ? 100 : 150, easing: "ease-out" })
+          .child(space.name))
         .when(spAhead > 0 && !spHovered && !spFolded, el => el.child(
           h_flex().id(`sp-ahead-${space.id}`).gap(2).items_center().text_size(10.5).text_color(t.dim).opacity(0.8)
             .tooltip(`${spAhead} unpushed ${spAhead === 1 ? "commit" : "commits"}`)
