@@ -6,6 +6,7 @@
   },
   "type": "row",
   "toast": "silent-toast",
+  "terminal_menu": "personal-menu",
   "children": [
     {
       "id": "sidebar",

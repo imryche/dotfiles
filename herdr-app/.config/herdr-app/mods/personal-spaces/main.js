@@ -1,12 +1,15 @@
 // One navigation row per tab. Spaces supply context, agents supply status.
 import { Background, PathBuilder, View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, hc, layout, machines, nextCommand, openOverlay, panes, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 
 const art = name => svg(`mods/workspace-chrome/${name}.svg`);
 const ITEM_GAP = 3;
 const ROW_HEIGHT = 30;
 const PITCH = ROW_HEIGHT + ITEM_GAP;
+const SPACE_HEAD_H = 22;
+const SPACE_GROUP_GAP = 8 + ITEM_GAP;
+const STACK_SPRING = { response: 210, damping: 0.92 };
 const SLIDE = { response: 220, damping: 1 };
 const LIST_INSET = 8;
 const TAB_INSET = 10;
@@ -25,6 +28,42 @@ const addMenu = (machine = undefined) => openOverlay({
   mod: "personal-spaces", kind: "popup", width: 210,
   props: { newMenu: true, ...(machine !== undefined ? { machine } : {}) },
 });
+const readJson = (key, fallback) => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? "");
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+};
+const hcError = (r, fallback = "Couldn't update host.") => {
+  try {
+    const msg = JSON.parse(r?.stdout || r?.stderr || "{}").error?.message;
+    if (msg) return msg;
+  } catch {}
+  return (r?.stderr || r?.stdout || fallback).trim();
+};
+const machineRecord = m => ({
+  name: m?.name ?? "",
+  target: m?.target ?? m?.name ?? "",
+  via: Boolean(m?.via),
+  session: m?.session || null,
+  temporary: Boolean(m?.temporary),
+});
+const machineAddArgs = m => {
+  const args = ["machine", "add", ...(m.via ? ["--via", m.target] : [m.target]), "--name", m.name];
+  if (m.session) args.push("--session", m.session);
+  if (m.temporary) args.push("--temp");
+  return args;
+};
+const migrateFolded = (oldName, newName) => {
+  const folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
+  if (!folded.has(oldName)) return;
+  folded.delete(oldName);
+  if (newName) folded.add(newName);
+  localStorage.setItem("machines.folded", JSON.stringify([...folded]));
+};
+const bumpHosts = () => setShared("machines.rev", Date.now());
 const GENERIC_STATUS = /^(?:working|thinking|idle|done|ready|waiting|blocked|running|loading|needs you|waiting for input|permission needed)\.?$/i;
 
 // Drops leading status glyphs/spinners and Codex's "[ ! ] " / "[ . ] " mark from OSC titles.
@@ -97,7 +136,7 @@ function tabDetails() {
   return { byTab, byTerminal };
 }
 
-function tabRows(space, byTab, byTerminal = null, agentTitles = null) {
+function tabRows(space, byTab, byTerminal = null, agentTitles = null, lastFocusedPane = null) {
   const rows = [];
   const counts = new Map();
   for (const tab of [...space.tabs].sort((a, b) => a.index - b.index)) {
@@ -106,7 +145,11 @@ function tabRows(space, byTab, byTerminal = null, agentTitles = null) {
     const active = space.active && tab.active;
     if (tab.settled && !active && status !== "blocked" && status !== "done") continue;
     const items = data?.panes ?? [];
-    const lead = items.find(p => p.program?.agent) ?? items.find(p => p.focused) ?? items[0];
+    const focusedId = lastFocusedPane?.[tab.id];
+    const lead = items.find(p => p.focused)
+      ?? (focusedId && items.find(p => p.pane === focusedId))
+      ?? items.find(p => p.program?.agent)
+      ?? items[0];
     const program = lead?.program;
     const term = lead?.terminal ? byTerminal?.get(lead.terminal) : null;
     const report = term?.report;
@@ -285,8 +328,55 @@ function glassPill(id, on, t, pillWidth, { held = false, rim = null, duration = 
 export default class Sidebar extends View {
   init(_props, cx) {
     const p = props();
-    if (p?.rowMenu || p?.newMenu) {
+    if (p?.rowMenu || p?.newMenu || p?.hostMenu) {
       this.menuIndex = 0;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    if (p?.hostEdit) {
+      this.editOrig = machineRecord(p.machine ?? { name: p.hostEdit });
+      this.editNameVal = this.editOrig.name;
+      this.editTargetVal = this.editOrig.target;
+      this.editSessionVal = this.editOrig.session ?? "";
+      this.editFocused = "name";
+      this.editSaving = false;
+      this.editError = null;
+      this.editName = InputState.new({ value: this.editNameVal, placeholder: "host" });
+      this.editTarget = InputState.new({ value: this.editTargetVal, placeholder: this.editOrig.via ? "ssh command" : "user@host" });
+      this.editSession = InputState.new({ value: this.editSessionVal, placeholder: "default" });
+      for (const [key, input, prop] of [["name", this.editName, "editNameVal"], ["target", this.editTarget, "editTargetVal"], ["session", this.editSession, "editSessionVal"]]) {
+        input.on("change", (_e, cx) => { this[prop] = input.value(); cx.notify(); });
+        input.on("focus", (_e, cx) => { this.editFocused = key; cx.notify(); });
+        input.on("blur", (_e, cx) => { if (this.editFocused === key) this.editFocused = null; cx.notify(); });
+        input.on("submit", (_e, cx) => this.saveHostEdit(cx));
+      }
+      this.editName.focus();
+      cx.timer.after(600, () => this.editName.focus());
+      this.handle = cx.focus_handle();
+      if (!p.machine?.target) {
+        cx.spawn(async cx => {
+          const r = await hc(["machine", "ls", "--json"]).catch(() => null);
+          if (r?.code !== 0) return;
+          try {
+            const found = (JSON.parse(r.stdout).machines ?? []).find(m => m.name === p.hostEdit);
+            if (!found) return;
+            this.editOrig = machineRecord(found);
+            this.editNameVal = this.editOrig.name;
+            this.editTargetVal = this.editOrig.target;
+            this.editSessionVal = this.editOrig.session ?? "";
+            this.editName.set_value(this.editNameVal);
+            this.editTarget.set_value(this.editTargetVal);
+            this.editSession.set_value(this.editSessionVal);
+            cx.notify();
+          } catch {}
+        });
+      }
+      return;
+    }
+    if (p?.hostRemove) {
+      this.removing = false;
+      this.removeError = null;
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
@@ -295,7 +385,9 @@ export default class Sidebar extends View {
     this.machines = [];
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]"));
-    this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
+    this.reconnecting = readJson("machines.reconnecting", {});
+    this.lastHostRev = shared("machines.rev") ?? 0;
+    this.lastFocusedPane = readJson("tab.focusedPane", {});
     this.agentTitles = {};
     try {
       const saved = JSON.parse(localStorage.getItem("tab.agentTitles") ?? "{}");
@@ -370,6 +462,91 @@ export default class Sidebar extends View {
     });
   }
 
+  saveHostEdit(cx) {
+    if (this.editSaving) return;
+    const p = props();
+    const orig = this.editOrig;
+    const name = this.editNameVal.trim();
+    const target = this.editTargetVal.trim();
+    const session = this.editSessionVal.trim() || null;
+    if (!name || !target) {
+      this.editError = !name ? "Name is required." : "Target is required.";
+      cx.notify();
+      return;
+    }
+    this.editSaving = true;
+    this.editError = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const updated = { ...orig, name, target, session };
+        const onlyRename = target === orig.target && session === orig.session;
+        if (onlyRename) {
+          if (name !== orig.name) {
+            const r = await hc(["machine", "rename", orig.name, name, "--json"]);
+            if (r.code !== 0) throw new Error(hcError(r, "Couldn't rename host."));
+            migrateFolded(orig.name, name);
+          }
+          bumpHosts();
+          closeOverlay(p.overlay);
+          return;
+        }
+        const rm = await hc(["machine", "rm", orig.name, "--json"]);
+        if (rm.code !== 0) {
+          const msg = hcError(rm, "Couldn't update host.");
+          if (!/machine_unknown/i.test(msg)) throw new Error(msg);
+        }
+        const add = await hc([...machineAddArgs(updated), "--json"]);
+        if (add.code !== 0) {
+          const reconn = readJson("machines.reconnecting", {});
+          reconn[orig.name] = { machine: orig, removed: true, busy: false, error: hcError(add, "Couldn't reconnect.") };
+          localStorage.setItem("machines.reconnecting", JSON.stringify(reconn));
+          bumpHosts();
+          throw new Error(hcError(add, "Couldn't reconnect with the new settings."));
+        }
+        const reconn = readJson("machines.reconnecting", {});
+        delete reconn[orig.name];
+        delete reconn[name];
+        localStorage.setItem("machines.reconnecting", JSON.stringify(reconn));
+        migrateFolded(orig.name, name);
+        bumpHosts();
+        closeOverlay(p.overlay);
+      } catch (e) {
+        this.editError = String(e.message ?? e);
+        this.editSaving = false;
+        cx.notify();
+      }
+    });
+  }
+
+  confirmRemoveHost(cx) {
+    if (this.removing) return;
+    const p = props();
+    const name = p.hostRemove;
+    this.removing = true;
+    this.removeError = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await hc(["machine", "rm", name, "--json"]);
+        if (r.code !== 0) {
+          const msg = hcError(r, "Couldn't remove host.");
+          if (!/machine_unknown/i.test(msg)) throw new Error(msg);
+        }
+        const reconn = readJson("machines.reconnecting", {});
+        delete reconn[name];
+        localStorage.setItem("machines.reconnecting", JSON.stringify(reconn));
+        migrateFolded(name, null);
+        bumpHosts();
+        closeOverlay(p.overlay);
+      } catch (e) {
+        this.removeError = String(e.message ?? e);
+        this.removing = false;
+        cx.notify();
+      }
+    });
+  }
+
   aheadOf(row) {
     const key = gitKey(row.space?.machine, row.cwd);
     return key ? (this.git[key]?.ahead ?? 0) : 0;
@@ -381,7 +558,7 @@ export default class Sidebar extends View {
     const keys = new Set();
     const keyByPane = new Map();
     for (const space of spaces()) {
-      for (const row of tabRows(space, byTab)) {
+      for (const row of tabRows(space, byTab, null, null, this.lastFocusedPane)) {
         const key = gitKey(space.machine, row.cwd);
         if (!key) continue;
         keys.add(key);
@@ -570,7 +747,7 @@ export default class Sidebar extends View {
     const group = spaces().find(s => s.id === p.space);
     const tab = group?.tabs.find(tab => tab.id === p.rowMenu);
     if (!tab) return div();
-    const spaceMenu = () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: group.id } } });
+    const spaceMenu = () => openOverlay({ mod: "personal-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: group.id } } });
     const list = tabDetails().byTab.get(tab.id)?.agents ?? [];
     const items = [
       ["square-pen", "Rename tab", () => run("tab.rename", { id: tab.id })],
@@ -580,25 +757,98 @@ export default class Sidebar extends View {
       ...list.map(a => ["terminal", a.pane_name || a.name || a.template || a.program?.name || a.address,
         () => a.depth ? run("terminal.peek", { terminal: a.address }) : run("agent.focus", { terminal: a.address }), a]),
     ];
-    return this.menu(p, t, items);
+    return this.menu(p, t, items, { showIcons: false });
   }
 
-  menu(p, t, items) {
+  hostMenu(p, t) {
+    const name = p.hostMenu;
+    const machine = p.machine;
+    const items = [
+      ["square-pen", "Edit host…", () => openOverlay({ mod: "personal-spaces", kind: "dialog", width: 420, height: 350, props: { hostEdit: name, machine } })],
+      ["x", "Remove host…", () => openOverlay({ mod: "personal-spaces", kind: "dialog", width: 400, height: 195, props: { hostRemove: name } }), null, true],
+    ];
+    return this.menu(p, t, items, { showIcons: false });
+  }
+
+  hostEditDialog(p, t) {
+    const field = (label, input, focused) => v_flex()
+      .child(div().pt(12).pb(6).text_size(11.5).text_color(t.dim).child(label))
+      .child(Input.new(input).h(34).px(10).rounded(8).border_1()
+        .border_color(focused ? t.accent : t.input)
+        .bg(t.background).text_size(12.8).text_color(t.foreground));
+    const btn = (id, label, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input)
+      .bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground)
+      .text_size(12.5).font_medium()
+      .when(this.editSaving && primary, el => el.opacity(0.6))
+      .hover(s => s.opacity(0.88))
+      .on_click(action)
+      .child(label);
+    return v_flex().id("host-edit").track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); }
+      })
+      .w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().child("Edit host"))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(field("Name", this.editName, this.editFocused === "name"))
+      .child(field(this.editOrig.via ? "Command (--via)" : "Target", this.editTarget, this.editFocused === "target"))
+      .child(field("Session (optional)", this.editSession, this.editFocused === "session"))
+      .when(Boolean(this.editError), el => el.child(div().pt(10).text_size(12).text_color(t.blocked).child(this.editError)))
+      .child(h_flex().pt(18).gap(8).justify_end()
+        .child(btn("he-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
+        .child(btn("he-save", this.editSaving ? "Saving…" : "Save", true, (_e, cx) => this.saveHostEdit(cx))));
+  }
+
+  hostRemoveDialog(p, t) {
+    const name = p.hostRemove;
+    const danger = t.ansi1 ?? t.blocked;
+    const btn = (id, label, destructive, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(destructive ? danger + "66" : t.input)
+      .bg(destructive ? danger + "26" : t.raised)
+      .text_color(destructive ? danger : t.foreground)
+      .text_size(12.5).font_medium()
+      .when(this.removing && destructive, el => el.opacity(0.6))
+      .hover(s => s.opacity(0.88))
+      .on_click(action)
+      .child(label);
+    return v_flex().id("host-remove").track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "enter") { this.confirmRemoveHost(cx); cx.stop_propagation(); }
+        else if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); }
+      })
+      .size_full().min_h(0).p(18).gap(12).bg(t.popover).text_size(13)
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(`Remove "${name}"?`))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().flex_1().min_h(0).text_color(t.muted)
+        .child(`Removes this host from Herdr. Its terminals keep running on ${name}.`))
+      .when(Boolean(this.removeError), el => el.child(div().text_size(12).text_color(t.blocked).child(this.removeError)))
+      .child(h_flex().justify_end().gap(8)
+        .child(btn("hr-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
+        .child(btn("hr-remove", this.removing ? "Removing…" : "Remove host", true, (_e, cx) => this.confirmRemoveHost(cx))));
+  }
+
+  menu(p, t, items, { showIcons = true } = {}) {
     const choose = fn => { closeOverlay(p.overlay); fn(); };
     return v_flex().id("sidebar-menu").track_focus(this.handle).w_full().max_h(440).overflow_y_scrollbar().p(5).bg(t.popover)
       .on_key_down((e, cx) => {
+        if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); return; }
         const delta = e.key === "up" ? -1 : e.key === "down" ? 1 : 0;
         if (!delta && e.key !== "enter") return;
         cx.stop_propagation();
         if (delta) { this.menuIndex = (this.menuIndex + delta + items.length) % items.length; cx.notify(); }
         else if (items[this.menuIndex]) choose(items[this.menuIndex][2]);
       })
-      .children(items.map(([icon, label, action, agent], i) => v_flex()
-        .when(i === 4 && Boolean(agent), el => el.child(div().px(8).pt(8).pb(3).text_size(11).text_color(t.dim).child("Agents in this tab")))
-        .child(h_flex().id(`action-${i}`).h(30).pl(8 + Math.min(agent?.depth ?? 0, 4) * 12).pr(5).gap(7).items_center().rounded(6)
+      .children(items.map(([icon, label, action, agent, divider], i) => v_flex()
+        .when(Boolean(divider), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .when(i === 4 && Boolean(agent), el => el.child(div().px(showIcons ? 8 : 10).pt(8).pb(3).text_size(11).text_color(t.dim).child("Agents in this tab")))
+        .child(h_flex().id(`action-${i}`).h(30).pl((showIcons ? 8 : 10) + Math.min(agent?.depth ?? 0, 4) * 12).pr(showIcons ? 5 : 10).gap(7).items_center().rounded(6)
           .bg(i === this.menuIndex ? t.raised : t.popover).hover(s => s.bg(t.hover)).text_color(t.foreground).text_size(12)
           .on_click(() => choose(action))
-          .child(agent ? programIcon(agent.program, t) : art(icon).size(13).flex_none().text_color(t.muted))
+          .when(showIcons, el => el.child(agent ? programIcon(agent.program, t) : art(icon).size(13).flex_none().text_color(t.muted)))
           .child(div().flex_1().min_w(0).truncate().child(label))
           .when(Boolean(agent), el => el.child(indicator(agent.status, t, `menu-${agent.address}`)))
           .when(agent?.depth === 0, el => el.child(div().id(`agent-pin-${agent.address}`).p(4).rounded(4).text_color(agent.pinned ? t.accent : t.dim)
@@ -612,8 +862,43 @@ export default class Sidebar extends View {
     const wasMoving = Boolean(this.drag?.moving);
     this.drag = null;
     if (tab && e.click_count === 2) { run("tab.rename", { id: tab.id }); cx.notify(); return; }
-    this.drag = { rows, i, machine: space.machine ?? null, scope: scopeKey ?? (space.machine ?? null), start: e.position.y,
+    this.drag = { kind: "tab", rows, i, machine: space.machine ?? null, scope: scopeKey ?? (space.machine ?? null), start: e.position.y,
       origin: e.bounds.y - i * PITCH, scroll: this.scroll.offset().y, delta: 0, target: i };
+    if (wasMoving) cx.notify();
+  }
+
+  spaceLayout(groups) {
+    const heights = groups.map(({ space, rows }) => {
+      const open = !this.foldedSpaces.has(space.id) && rows.length > 0;
+      return open ? SPACE_HEAD_H + rows.length * PITCH : SPACE_HEAD_H;
+    });
+    const tops = [];
+    let y = 0;
+    for (const h of heights) {
+      tops.push(y);
+      y += h + SPACE_GROUP_GAP;
+    }
+    return { heights, tops, totalH: Math.max(0, y - SPACE_GROUP_GAP) };
+  }
+
+  startSpaceDrag(groups, i, e, cx, machineName) {
+    const wasMoving = Boolean(this.drag?.moving);
+    this.drag = null;
+    const { heights, tops } = this.spaceLayout(groups);
+    this.drag = {
+      kind: "space",
+      groups,
+      heights,
+      tops,
+      i,
+      scope: machineName,
+      start: e.position.y,
+      scroll: this.scroll.offset().y,
+      delta: 0,
+      target: i,
+      stacked: false,
+      stackScheduled: false,
+    };
     if (wasMoving) cx.notify();
   }
 
@@ -623,14 +908,54 @@ export default class Sidebar extends View {
     if (!release && e.pressed_button !== "left") { this.drag = null; if (d.moving) cx.notify(); return; }
     const dy = e.position.y - d.start;
     const scroll = this.scroll.offset().y - d.scroll;
+    const wasMoving = Boolean(d.moving);
+    d.moving ||= Math.abs(dy) >= 4;
+    d.delta = dy + scroll;
+    if (d.kind === "space") {
+      if (d.moving) {
+        this.hovered.delete(`space-add-${d.groups[d.i].space.id}`);
+        if (!d.stackScheduled) {
+          d.stackScheduled = true;
+          cx.timer.after(16, cx => {
+            if (this.drag === d && !d.settling) { d.stacked = true; cx.notify(); }
+          });
+        }
+      }
+      const heldCenter = d.tops[d.i] + d.delta + SPACE_HEAD_H / 2;
+      let target = 0;
+      let y = 0;
+      for (let n = 0; n < d.groups.length; n++) {
+        if (n === d.i) continue;
+        if (heldCenter > y + d.heights[n] / 2) target++;
+        y += d.heights[n] + SPACE_GROUP_GAP;
+      }
+      d.target = target;
+      if (release) {
+        const from = d.groups[d.i].space;
+        if (!d.moving) {
+          this.drag = null;
+          this.foldedSpaces.has(from.id) ? this.foldedSpaces.delete(from.id) : this.foldedSpaces.add(from.id);
+          localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
+        } else {
+          d.settling = true;
+          d.stacked = false;
+          if (target !== d.i) {
+            const to = d.groups[target].space;
+            run("space.move", { id: from.id, index: to.index });
+          }
+          cx.timer.after(260, cx => { if (this.drag === d) { this.drag = null; cx.notify(); } });
+        }
+        cx.notify();
+      } else if (d.moving || wasMoving) {
+        cx.notify();
+      }
+      return;
+    }
     const y = e.position.y - d.origin + scroll;
     const local = e.local_position;
     const inside = local.x >= 0 && local.x < e.bounds.width && local.y >= 0 && local.y < e.bounds.height
       && y >= 0 && y < d.rows.length * PITCH - ITEM_GAP;
     const target = inside ? Math.floor((y + ITEM_GAP / 2) / PITCH) : -1;
-    const wasMoving = Boolean(d.moving);
-    d.moving ||= Math.abs(dy) >= 4;
-    d.delta = dy + scroll;
     d.target = target;
     if (release) {
       const from = d.rows[d.i], to = d.rows[target];
@@ -647,6 +972,76 @@ export default class Sidebar extends View {
     } else if (d.moving || wasMoving) {
       cx.notify();
     }
+  }
+
+  dragSpaceList(d, renderGroup, renderTab, t, pillWidth) {
+    const { groups, heights, tops, i, target, stacked } = d;
+    const fg = rgb(t.foreground);
+    const chrome = rgb(t.chrome);
+    const pillPad = (ROW_HEIGHT - SPACE_HEAD_H) / 2;
+    const others = groups.map((_, n) => n).filter(n => n !== i);
+    const order = [...others];
+    order.splice(target, 0, i);
+    const slotTop = [];
+    let y = 0;
+    for (const n of order) {
+      slotTop[n] = y;
+      y += heights[n] + SPACE_GROUP_GAP;
+    }
+    const totalH = Math.max(0, y - SPACE_GROUP_GAP);
+    const heldGroup = groups[i];
+    const heldKey = heldGroup.space.id;
+    const heldOpen = !this.foldedSpaces.has(heldKey) && heldGroup.rows.length > 0;
+    const heldStatus = heldGroup.rows.reduce((top, row) => urgency(top, row.status), null);
+    const deckCount = heldOpen ? Math.min(heldGroup.rows.length, 2) : 0;
+    const heldFollow = d.delta;
+    const heldSlide = d.settling ? slotTop[i] - tops[i] - heldFollow : 0;
+    const deckSpecs = [
+      { inset: 8, offset: 5, bg: withAlpha(chrome, "c8"), rim: withAlpha(fg, "14") },
+      { inset: 16, offset: 9, bg: withAlpha(chrome, "a4"), rim: withAlpha(fg, "0d") },
+    ];
+    return div().id("reorder-spaces").relative().h(totalH).flex_none()
+      .children([
+        ...others.map(n => {
+          const key = groups[n].space.id;
+          const slide = slotTop[n] - tops[n];
+          return div().id(`space-track-${key}`).absolute().left(0).right(0).top(tops[n]).h(heights[n])
+            .child(div().id(`space-slide-${key}`).absolute().left(0).right(0).top(slide).h(heights[n]).spring("top", SLIDE)
+              .opacity(0.68).transition("opacity", { duration: 150, easing: "ease-out" })
+              .child(renderGroup(groups[n], n)));
+        }),
+        div().id(`space-track-${heldKey}`).absolute().left(0).right(0).top(tops[i] - pillPad + heldFollow).h(ROW_HEIGHT)
+          .child(div().id(`space-slide-${heldKey}`).absolute().left(0).right(0).top(heldSlide).h(ROW_HEIGHT).spring("top", SLIDE)
+            .cursor_grabbing()
+            .when(deckCount >= 2, el => el.child(
+              div().id(`space-deck-2-${heldKey}`).absolute().left(deckSpecs[1].inset).right(deckSpecs[1].inset)
+                .top(stacked ? deckSpecs[1].offset : 0).h(ROW_HEIGHT).rounded_full()
+                .bg(deckSpecs[1].bg).border_1().border_color(deckSpecs[1].rim)
+                .opacity(stacked ? 1 : 0)
+                .spring("top", STACK_SPRING)
+                .transition("opacity", { duration: 140, easing: "ease-out" })))
+            .when(deckCount >= 1, el => el.child(
+              div().id(`space-deck-1-${heldKey}`).absolute().left(deckSpecs[0].inset).right(deckSpecs[0].inset)
+                .top(stacked ? deckSpecs[0].offset : 0).h(ROW_HEIGHT).rounded_full()
+                .bg(deckSpecs[0].bg).border_1().border_color(deckSpecs[0].rim)
+                .opacity(stacked ? 1 : 0)
+                .spring("top", STACK_SPRING)
+                .transition("opacity", { duration: 140, easing: "ease-out" })))
+            .when(heldOpen, el => el.children(heldGroup.rows.map((row, k) =>
+              div().id(`space-tuck-${row.tab.id}`).absolute().left(0).right(0).h(ROW_HEIGHT)
+                .top(stacked ? 0 : pillPad + SPACE_HEAD_H + ITEM_GAP + k * PITCH)
+                .opacity(stacked ? 0 : 1)
+                .spring("top", STACK_SPRING)
+                .transition("opacity", { duration: 130, easing: "ease-out" })
+                .child(renderTab(row)))))
+            .child(div().id(`space-pill-${heldKey}`).relative().h(ROW_HEIGHT).rounded_full().shadow_sm()
+              .bg(withAlpha(chrome, "99"))
+              .child(glassPill(`held-space-${heldKey}`, true, t, pillWidth, { held: true, duration: 90 }))
+              .child(h_flex().h(ROW_HEIGHT).px(TAB_INSET).gap(6).items_center().rounded_full()
+                .child(div().flex_1().min_w(0).truncate().font_family("Geist").font_semibold().text_size(11.5)
+                  .text_color(t.foreground).child(heldGroup.space.name))
+                .when(Boolean(heldStatus), el => el.child(trailing(indicator(heldStatus, t, `sd-${heldKey}`))))))),
+      ]);
   }
 
   dragList(d, render, currentRows, t, pillWidth) {
@@ -745,6 +1140,15 @@ export default class Sidebar extends View {
       .transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" });
     const heading = h_flex().id(headingId).h(26).flex_none().gap(7).rounded(7).items_center().text_size(13).text_color(t.dim)
       .on_click(toggle)
+      .when(name !== null, el => el.on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({
+          mod: "personal-spaces",
+          kind: "popup",
+          width: 210,
+          props: { hostMenu: name, machine: machine ?? null },
+        });
+      }))
       .on_hover((on, cx) => {
         if (on) this.hovered.add(headingId);
         else { this.hovered.delete(headingId); this.hovered.delete(addId); }
@@ -755,8 +1159,8 @@ export default class Sidebar extends View {
       .child(ink(h_flex().id(`${headingId}-icon`).w(ICON_SLOT).flex_none().items_center()
         .when(collapsed, el => el.justify_center())
         .when(!collapsed, el => el.justify_start()))
-        .child(art(name ? "server" : "monitor").size(name ? 16 : 17)
-          .when(!collapsed, el => el.ml(name ? -2 : -1.5))))
+        .child((name ? art("server") : svg("mods/personal-spaces/laptop.svg")).size(name ? 16 : 17)
+          .when(!collapsed, el => el.ml(name ? -2 : -1))))
       .when(!collapsed, el => el.child(ink(div().id(`${headingId}-label`).flex_1().min_w(0).truncate().font_family("Geist").font_semibold()).child(name ?? "This computer"))
         .when(!loading && !offline && !rebuilding && !folded, el => el.child(trailing(
           div().id(addId).size(20).rounded(5).flex().items_center().justify_center()
@@ -789,7 +1193,7 @@ export default class Sidebar extends View {
       return h_flex().id(`empty-space-${space.id}`).h(ROW_HEIGHT).gap(7).items_center().rounded(12).text_color(t.muted)
         .when(collapsed, el => el.justify_center()).when(!collapsed, el => el.px(TAB_INSET))
         .when(!this.drag?.moving, el => el.hover(s => s.bg(t.hover)).tooltip(space.name))
-        .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
+        .on_mouse_down("right", () => openOverlay({ mod: "personal-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
         .child(h_flex().w(ICON_SLOT).flex_none().items_center().justify_center().child(art("folder").size(14)))
         .when(!collapsed, el => el.child(div().truncate().child(space.name)));
     };
@@ -801,28 +1205,22 @@ export default class Sidebar extends View {
         .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx, name)) }));
       return items;
     }
-    groups.forEach(({ space, rows }, gi) => {
-      if (gi > 0) items.push({ element: div().h(8 - ITEM_GAP).flex_none() });
+    const buildSpaceHeading = (space, rows, gi) => {
       const spFolded = this.foldedSpaces.has(space.id);
       const spId = `space-${space.id}`;
       const spAddId = `space-add-${space.id}`;
-      const spHovered = this.hovered.has(spId);
+      const spHovered = !this.drag?.moving && this.hovered.has(spId);
       const spAddHovered = spHovered && this.hovered.has(spAddId);
       const spStatus = rows.reduce((top, row) => urgency(top, row.status), null);
       const spAhead = rows.reduce((max, row) => Math.max(max, this.aheadOf(row)), 0);
-      const toggleSpace = (_e, cx) => {
-        spFolded ? this.foldedSpaces.delete(space.id) : this.foldedSpaces.add(space.id);
-        localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
-        cx.notify();
-      };
-      const spaceHeading = h_flex().id(spId).h(22).flex_none().px(TAB_INSET).gap(6).items_center().rounded(6)
-        .on_click(toggleSpace)
+      return h_flex().id(spId).h(SPACE_HEAD_H).flex_none().px(TAB_INSET).gap(6).items_center().rounded(6)
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.startSpaceDrag(groups, gi, e, cx, name); })
         .on_hover((on, cx) => {
           if (on) this.hovered.add(spId);
           else { this.hovered.delete(spId); this.hovered.delete(spAddId); }
           cx.notify();
         })
-        .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
+        .on_mouse_down("right", () => openOverlay({ mod: "personal-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
         .child(div().id(`${spId}-label`).flex_1().min_w(0).truncate().font_family("Geist").font_semibold().text_size(11.5)
           .text_color(t.muted).opacity(spHovered ? 1 : 0.68)
           .transition("opacity", { duration: spHovered ? 100 : 150, easing: "ease-out" })
@@ -836,6 +1234,7 @@ export default class Sidebar extends View {
         .when(spHovered, el => el.child(trailing(
           div().id(spAddId).size(18).rounded(4).flex().items_center().justify_center()
             .on_hover((on, cx) => { on ? this.hovered.add(spAddId) : this.hovered.delete(spAddId); cx.notify(); })
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .tooltip("New tab")
             .on_click((_e, cx) => {
               cx.stop_propagation();
@@ -845,10 +1244,26 @@ export default class Sidebar extends View {
               run("tab.new", { space: space.id });
             })
             .child(svg("mods/personal-spaces/plus.svg").size(12).text_color(spAddHovered ? (t.ansi15 ?? t.foreground) : t.dim)))));
-      items.push({ element: spaceHeading });
+    };
+    if (this.drag?.kind === "space" && this.drag.moving && this.drag.scope === name) {
+      const renderGroup = ({ space, rows }, gi) => {
+        const open = !this.foldedSpaces.has(space.id) && rows.length > 0;
+        return v_flex().gap(ITEM_GAP)
+          .child(buildSpaceHeading(space, rows, gi))
+          .when(open, el => el.children(rows.map(row => render(row, false))));
+      };
+      items.push({ element: this.dragSpaceList(this.drag, renderGroup, row => render(row, false), t, pillWidth), slots: groups.flatMap(g => g.rows.map(r => r.tab?.id)) });
+      const note = loading ? "Loading…" : offline ? (machine?.state ?? "Offline").replace(/_/g, " ") : null;
+      if (note) items.push({ element: div().px(TAB_INSET).py(3).text_size(11.5).text_color(t.dim).child(note) });
+      return items;
+    }
+    groups.forEach(({ space, rows }, gi) => {
+      if (gi > 0) items.push({ element: div().h(8 - ITEM_GAP).flex_none() });
+      const spFolded = this.foldedSpaces.has(space.id);
+      items.push({ element: buildSpaceHeading(space, rows, gi) });
       if (spFolded || !rows.length) return;
       const scope = `space:${space.id}`;
-      if (this.drag?.moving && this.drag.scope === scope) {
+      if (this.drag?.kind !== "space" && this.drag?.moving && this.drag.scope === scope) {
         items.push({ element: this.dragList(this.drag, render, rows, t, pillWidth), slots: rows.map(row => row.tab?.id) });
       } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
         .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx, scope)) }));
@@ -860,8 +1275,18 @@ export default class Sidebar extends View {
 
   syncAgentTitles(byTab, byTerminal) {
     let changed = false;
+    let focusedChanged = false;
     const activeAgents = new Set();
-    for (const data of byTab.values()) {
+    const activeTabs = new Set();
+    const focus = focused();
+    for (const [tabId, data] of byTab.entries()) {
+      activeTabs.add(tabId);
+      const activePane = data.panes.find(p => p.focused)
+        ?? (focus?.tab === tabId ? data.panes.find(p => p.pane === focus.pane) : null);
+      if (activePane && this.lastFocusedPane[tabId] !== activePane.pane) {
+        this.lastFocusedPane[tabId] = activePane.pane;
+        focusedChanged = true;
+      }
       for (const pane of data.panes) {
         if (!pane.terminal || !pane.program?.agent) continue;
         activeAgents.add(pane.terminal);
@@ -882,14 +1307,31 @@ export default class Sidebar extends View {
         changed = true;
       }
     }
+    for (const tabId of Object.keys(this.lastFocusedPane)) {
+      if (!activeTabs.has(tabId)) {
+        delete this.lastFocusedPane[tabId];
+        focusedChanged = true;
+      }
+    }
     if (changed && !checking()) localStorage.setItem("tab.agentTitles", JSON.stringify(this.agentTitles));
+    if (focusedChanged && !checking()) localStorage.setItem("tab.focusedPane", JSON.stringify(this.lastFocusedPane));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const p = props();
     if (p?.newMenu) return this.newMenu(p, t);
     if (p?.rowMenu) return this.rowMenu(p, t);
+    if (p?.hostMenu) return this.hostMenu(p, t);
+    if (p?.hostEdit) return this.hostEditDialog(p, t);
+    if (p?.hostRemove) return this.hostRemoveDialog(p, t);
+    const rev = shared("machines.rev") ?? 0;
+    if (rev !== this.lastHostRev) {
+      this.lastHostRev = rev;
+      this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
+      this.reconnecting = readJson("machines.reconnecting", {});
+      this.refreshMachines(cx);
+    }
     const root = layout();
     const width = findNode(root, "sidebar")?.size?.px ?? 268;
     const collapsed = width < 160;
@@ -908,7 +1350,7 @@ export default class Sidebar extends View {
     for (const name of [null, ...[...remote].sort()]) {
       if (items.length) { items.push(div().h(13 - 2 * ITEM_GAP).flex_none()); slot++; }
       const mine = allSpaces.filter(s => (s.machine ?? null) === name).sort((a, b) => a.index - b.index);
-      const groups = mine.map(space => ({ space, rows: tabRows(space, byTab, byTerminal, this.agentTitles) }));
+      const groups = mine.map(space => ({ space, rows: tabRows(space, byTab, byTerminal, this.agentTitles, this.lastFocusedPane) }));
       order.push(...groups.flatMap(({ rows }) => rows.flatMap(row => row.agents.filter(a => a.depth === 0).map(a => a.address))));
       for (const { element, tab, slots = [tab] } of this.machineGroup(name, groups, states.get(name), t, collapsed, remote.size > 0, rim, pillWidth)) {
         for (const id of slots) {
