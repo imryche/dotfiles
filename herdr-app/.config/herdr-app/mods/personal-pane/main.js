@@ -20,24 +20,38 @@ function folder(cwd) {
 }
 
 export default class Pane extends View {
-  init() { this.hovered = false; }
+  init() {
+    this.hovered = false;
+    this.hoveredBtn = null;
+  }
 
   me() {
     return panes().find((p) => p.pane === props()?.pane);
   }
 
-  button(t, id, icon, command, args) {
+  button(t, id, icon, command, args, ml = 0) {
+    const hovered = this.hovered && this.hoveredBtn === id;
     return div()
       .id(id)
-      .p(3)
-      .rounded(4)
-      .text_color(t.dim)
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .size(20)
+      .flex()
+      .items_center()
+      .justify_center()
+      .when(ml !== 0, (el) => el.ml(ml))
+      .on_hover((on, cx) => {
+        if (on) this.hoveredBtn = id;
+        else if (this.hoveredBtn === id) this.hoveredBtn = null;
+        cx.notify();
+      })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
+        this.hoveredBtn = null;
+        if (command === "pane.close") this.hovered = false;
+        cx.notify();
         run(command, args);
       })
-      .child(svg(`mods/pane/${icon}.svg`).size(14));
+      .child(svg(`mods/pane/${icon}.svg`).size(14).text_color(hovered ? (t.ansi15 ?? t.foreground) : t.dim));
   }
 
   render(cx) {
@@ -51,23 +65,31 @@ export default class Pane extends View {
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
-      .px(10)
+      .px(14)
       .gap(8)
       .items_center()
-      .border_b(1)
-      .border_color(t.border)
       .text_size(12)
-      .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
+      .on_hover((hovered, cx) => {
+        this.hovered = hovered;
+        if (!hovered) this.hoveredBtn = null;
+        cx.notify();
+      })
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
       .child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(5).flex_none().rounded_full().bg(t.ansi2 ?? t.done)))
-      .when(this.hovered, el => el
-        .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
-        .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
-        .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
-        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
+      .when(this.hovered, el => el.child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .gap(2)
+          .mr(-4)
+          .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
+          .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
+          .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
+          .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane }, -2))
+      ));
   }
 }

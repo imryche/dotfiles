@@ -58,7 +58,7 @@
                       "mod": "personal-pane"
                     },
                     "reveal": "always",
-                    "height": 30,
+                    "height": 28,
                     "position": "top"
                   },
                   "background": "background",
@@ -121,7 +121,7 @@
   "terminal_opacity": 0,
   "terminal_padding": [
     14,
-    12
+    8
   ],
   "divider": {
     "width": 0,
