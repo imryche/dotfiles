@@ -648,7 +648,7 @@ export default class Sidebar extends View {
     const hovered = this.hovered.has(headingId);
     const ink = el => el.text_color(t.muted).opacity(hovered ? 1 : 0.65)
       .transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" });
-    const heading = h_flex().id(headingId).h(28).flex_none().gap(7).rounded(7).items_center().text_size(13).text_color(t.dim)
+    const heading = h_flex().id(headingId).h(28).flex_none().gap(7).rounded(7).items_center().text_size(12).text_color(t.dim)
       .on_click(toggle)
       .on_hover((on, cx) => { on ? this.hovered.add(headingId) : this.hovered.delete(headingId); cx.notify(); })
       .when(collapsed, el => el.justify_center())
