@@ -10,7 +10,8 @@ const PITCH = ROW_HEIGHT + ITEM_GAP;
 const SLIDE = { response: 220, damping: 1 };
 const LIST_INSET = 8;
 const TAB_INSET = 10;
-const ICON_SLOT = 19;
+const ICON_SLOT = 22;
+const ICON_HEIGHT = 18;
 const STATUS_SLOT = 16;
 const CHROME_ICON_SIZE = 18;
 const TOOL_SIZE = 26;
@@ -123,12 +124,59 @@ function tabRows(space, byTab, byTerminal = null, agentTitles = null) {
   return rows;
 }
 
+function superellipsePath(builder, w, h, inset = 0, n = 4.2, steps = 64) {
+  const cx = w / 2;
+  const cy = h / 2;
+  const rx = cx - inset;
+  const ry = cy - inset;
+  for (let i = 0; i < steps; i++) {
+    const a = (2 * Math.PI * i) / steps;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const x = cx + rx * Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n);
+    const y = cy + ry * Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n);
+    if (i === 0) builder.move_to(x, y);
+    else builder.line_to(x, y);
+  }
+  return builder.close().build();
+}
+
+const ICON_TILE_PATH = superellipsePath(PathBuilder.fill(), ICON_SLOT, ICON_HEIGHT, 0);
+const ICON_TILE_RIM_PATH = superellipsePath(PathBuilder.stroke(0.75), ICON_SLOT, ICON_HEIGHT, 0.4);
+
+function glassTileLayers(bgColor, t) {
+  const fg = rgb(t.foreground);
+  const bright = rgb(t.ansi15 ?? t.foreground);
+  return [
+    globalThis.window.paint_path(ICON_TILE_PATH, bgColor).absolute().inset_0(),
+    globalThis.window.paint_path(
+      ICON_TILE_PATH,
+      Background.linear_gradient(180, withAlpha(bright, "14"), "#00000018").color_space("oklab"),
+    ).absolute().inset_0(),
+    globalThis.window.paint_path(
+      ICON_TILE_RIM_PATH,
+      Background.linear_gradient(175, withAlpha(bright, "20"), withAlpha(fg, "05")).color_space("oklab"),
+    ).absolute().inset_0(),
+    globalThis.window.paint_path(
+      ICON_TILE_RIM_PATH,
+      Background.linear_gradient(355, withAlpha(bright, "0c"), withAlpha(fg, "00")).color_space("oklab"),
+    ).absolute().inset_0(),
+  ];
+}
+
 function programIcon(program, t) {
-  const box = h_flex().size(ICON_SLOT).flex_none().rounded(5).items_center().justify_center();
-  if (program?.key === "program") return box.bg(t.foreground + "10").text_color(t.muted).child(art("terminal").size(13));
+  const box = h_flex().relative().w(ICON_SLOT).h(ICON_HEIGHT).flex_none().items_center().justify_center();
+  if (program?.key === "program") {
+    return box
+      .children(glassTileLayers(t.foreground + "10", t))
+      .text_color(t.muted)
+      .child(art("terminal").size(13));
+  }
   const icon = program?.icon;
   const glyph = !icon ? art("terminal").size(13) : program.tint ? svg(icon).size(13) : image(icon).size(14);
-  return box.text_color(program?.color ?? t.muted).when(Boolean(program?.tile), el => el.bg(program.tile))
+  return box
+    .when(Boolean(program?.tile), el => el.children(glassTileLayers(program.tile, t)))
+    .text_color(program?.color ?? t.muted)
     .child(glyph);
 }
 
