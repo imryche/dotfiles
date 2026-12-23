@@ -21,7 +21,10 @@ const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const statusName = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 const urgency = (a, b) => (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a;
 const statusOf = status => status === "error" ? "blocked" : status;
-const addMenu = () => openOverlay({ mod: "personal-spaces", kind: "popup", width: 210, props: { newMenu: true } });
+const addMenu = (machine = undefined) => openOverlay({
+  mod: "personal-spaces", kind: "popup", width: 210,
+  props: { newMenu: true, ...(machine !== undefined ? { machine } : {}) },
+});
 const GENERIC_STATUS = /^(?:working|thinking|idle|done|ready|waiting|blocked|running|loading|needs you|waiting for input|permission needed)\.?$/i;
 
 // Drops leading status glyphs/spinners and Codex's "[ ! ] " / "[ . ] " mark from OSC titles.
@@ -291,6 +294,7 @@ export default class Sidebar extends View {
     this.hovered = new Set();
     this.machines = [];
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
+    this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]"));
     this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
     this.agentTitles = {};
     try {
@@ -535,18 +539,29 @@ export default class Sidebar extends View {
   }
 
   newMenu(p, t) {
-    const space = spaces().find(s => s.active);
-    const items = [
-      ["terminal", "Terminal", () => run("tab.new", { space: space?.id })],
-      ["plus", "New space", () => run("space.new")],
-    ];
+    const scoped = p?.machine !== undefined;
+    const targetMachine = scoped ? (p.machine || null) : undefined;
+    const all = spaces();
+    const space = scoped
+      ? (all.find(s => (s.machine ?? null) === targetMachine && s.active) ?? all.find(s => (s.machine ?? null) === targetMachine))
+      : all.find(s => s.active);
+    const items = [];
+    if (space || !scoped) {
+      items.push(["terminal", "Terminal", () => run("tab.new", { space: space?.id })]);
+    }
+    items.push(["plus", "New space", () => run("space.new", scoped ? { machine: p.machine } : {})]);
     if (space) {
+      const paneInSpace = panes().find(pane => pane.focused && space.tabs.some(tab => tab.id === pane.tab));
+      const folder = paneInSpace?.cwd ?? space.folder;
       const worktree = (action, width, height) => () => openOverlay({ mod: "worktree", kind: "dialog", width, height,
-        props: { space: space.id, folder: panes().find(pane => pane.focused)?.cwd, action } });
+        props: { space: space.id, folder, action } });
       items.push(
         ["branch", "New worktree…", worktree("new", 460, 280)],
         ["branch", "Open worktree…", worktree("open", 560, 480)],
       );
+    }
+    if (!scoped) {
+      items.push(["server", "New host…", () => run("mod.open", { name: "machine-add" })]);
     }
     return this.menu(p, t, items);
   }
@@ -592,12 +607,12 @@ export default class Sidebar extends View {
             .child(art(agent.pinned ? "pin-off" : "pin").size(12)))))));
   }
 
-  startDrag(rows, i, e, cx) {
+  startDrag(rows, i, e, cx, scopeKey = null) {
     const { space, tab } = rows[i];
     const wasMoving = Boolean(this.drag?.moving);
     this.drag = null;
     if (tab && e.click_count === 2) { run("tab.rename", { id: tab.id }); cx.notify(); return; }
-    this.drag = { rows, i, machine: space.machine ?? null, start: e.position.y,
+    this.drag = { rows, i, machine: space.machine ?? null, scope: scopeKey ?? (space.machine ?? null), start: e.position.y,
       origin: e.bounds.y - i * PITCH, scroll: this.scroll.offset().y, delta: 0, target: i };
     if (wasMoving) cx.notify();
   }
@@ -661,7 +676,7 @@ export default class Sidebar extends View {
               .child(glassPill(`held-${key}`, true, t, pillWidth, { held: true, duration: 90 })))
             .child(render(row, held).when(Boolean(d.settling), el => el.on_mouse_down("left", (e, cx) => {
               const index = currentRows.findIndex(r => (r.tab?.id ?? r.space.id) === key);
-              if (index >= 0) this.startDrag(currentRows, index, e, cx);
+              if (index >= 0) this.startDrag(currentRows, index, e, cx, d.scope);
             }))));
       }));
   }
@@ -669,14 +684,33 @@ export default class Sidebar extends View {
   row(row, t, collapsed, rim, pillWidth, held = false) {
     const { tab, space, title, program, branch, status, active } = row;
     const id = `tab-${tab.id}`;
+    const closeId = `tab-close-${tab.id}`;
     const hovered = this.hovered.has(id);
+    const closeHovered = hovered && this.hovered.has(closeId);
+    const showClose = !collapsed && hovered && !this.drag?.moving && !held;
     const hasStatus = status === "working" || status === "blocked" || status === "done";
-    const ahead = hasStatus ? 0 : this.aheadOf(row);
+    const ahead = collapsed && !hasStatus ? this.aheadOf(row) : 0;
     const unpushedText = ahead > 0 ? `${ahead} unpushed ${ahead === 1 ? "commit" : "commits"}` : null;
     const context = [title, space.name, branch && branch !== space.name && branch, statusName[status], unpushedText].filter(Boolean).join("\n");
-    const statusEl = hasStatus ? indicator(status, t, `${held ? "held-" : ""}${tab.id}`) : ahead > 0 ? unpushed(tab.id, ahead, t, collapsed ? 10 : 12) : div();
+    const statusEl = hasStatus ? indicator(status, t, `${held ? "held-" : ""}${tab.id}`) : ahead > 0 ? unpushed(tab.id, ahead, t, 10) : div();
+    const closeEl = div().id(closeId).size(18).rounded(4).flex().items_center().justify_center()
+      .on_hover((on, cx) => { on ? this.hovered.add(closeId) : this.hovered.delete(closeId); cx.notify(); })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.hovered.delete(id);
+        this.hovered.delete(closeId);
+        cx.notify();
+        run("tab.close", { id: tab.id });
+      })
+      .tooltip("Close tab")
+      .child(svg("mods/personal-spaces/x.svg").size(12).text_color(closeHovered ? (t.ansi15 ?? t.foreground) : t.dim));
     return h_flex().id(id).relative().h(ROW_HEIGHT).flex_none().rounded_full().items_center()
-      .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
+      .on_hover((on, cx) => {
+        if (on) this.hovered.add(id);
+        else { this.hovered.delete(id); this.hovered.delete(closeId); }
+        cx.notify();
+      })
       .when(collapsed, el => el.justify_center())
       .when(!collapsed, el => el.px(TAB_INSET).gap(7))
       .when(!this.drag?.moving && collapsed, el => el.tooltip(context))
@@ -686,8 +720,7 @@ export default class Sidebar extends View {
       .child(programIcon(program, t))
       .when(!collapsed, el => el
         .child(div().flex_1().min_w(0).truncate().text_color(active || (hovered && !this.drag?.moving) || status === "blocked" ? t.foreground : t.muted).child(title))
-        .child(div().min_w(0).max_w("35%").truncate().text_right().text_size(11.5).text_color(t.dim).opacity(0.88).child(space.name))
-        .child(trailing(statusEl)))
+        .child(trailing(showClose ? closeEl : statusEl)))
       .when(collapsed && (hasStatus || ahead > 0), el => el.child(div().absolute().right(3).top(3).child(statusEl)));
   }
 
@@ -705,20 +738,39 @@ export default class Sidebar extends View {
       cx.notify();
     };
     const headingId = `machine-${id}`;
+    const addId = `machine-add-${id}`;
     const hovered = this.hovered.has(headingId);
-    const ink = el => el.text_color(t.muted).opacity(hovered ? 1 : 0.65)
+    const addHovered = hovered && this.hovered.has(addId);
+    const ink = el => el.text_color(t.muted).opacity(hovered ? 1 : 0.68)
       .transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" });
-    const heading = h_flex().id(headingId).h(28).flex_none().gap(7).rounded(7).items_center().text_size(12).text_color(t.dim)
+    const heading = h_flex().id(headingId).h(26).flex_none().gap(7).rounded(7).items_center().text_size(13).text_color(t.dim)
       .on_click(toggle)
-      .on_hover((on, cx) => { on ? this.hovered.add(headingId) : this.hovered.delete(headingId); cx.notify(); })
+      .on_hover((on, cx) => {
+        if (on) this.hovered.add(headingId);
+        else { this.hovered.delete(headingId); this.hovered.delete(addId); }
+        cx.notify();
+      })
       .when(collapsed, el => el.justify_center())
-      .when(!collapsed, el => el.pl(TAB_INSET).pr(LIST_INSET).when(!folded, heading => heading.mb(8 - ITEM_GAP)))
-      .child(ink(h_flex().id(`${headingId}-icon`).w(ICON_SLOT).flex_none().items_center().justify_center())
-        .child(art(name ? "server" : "monitor").size(name ? 16 : CHROME_ICON_SIZE)))
+      .when(!collapsed, el => el.pl(TAB_INSET).pr(TAB_INSET).when(!folded, heading => heading.mb(5 - ITEM_GAP)))
+      .child(ink(h_flex().id(`${headingId}-icon`).w(ICON_SLOT).flex_none().items_center()
+        .when(collapsed, el => el.justify_center())
+        .when(!collapsed, el => el.justify_start()))
+        .child(art(name ? "server" : "monitor").size(name ? 16 : 17)
+          .when(!collapsed, el => el.ml(name ? -2 : -1.5))))
       .when(!collapsed, el => el.child(ink(div().id(`${headingId}-label`).flex_1().min_w(0).truncate().font_family("Geist").font_semibold()).child(name ?? "This computer"))
-        .when(multiMachine && !loading && !offline && !rebuilding, el => el.child(div().id(`machine-add-${id}`).p(4).rounded(4)
-          .hover(s => s.bg(t.raised)).tooltip(`New space on ${name ?? "this computer"}`)
-          .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: name ?? "" }); }).child(art("plus").size(11))))
+        .when(!loading && !offline && !rebuilding && !folded, el => el.child(trailing(
+          div().id(addId).size(20).rounded(5).flex().items_center().justify_center()
+            .opacity(hovered ? 1 : 0).transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" })
+            .on_hover((on, cx) => { on ? this.hovered.add(addId) : this.hovered.delete(addId); cx.notify(); })
+            .tooltip("New space")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.hovered.delete(headingId);
+              this.hovered.delete(addId);
+              cx.notify();
+              run("space.new", { machine: name ?? "" });
+            })
+            .child(svg("mods/personal-spaces/plus.svg").size(13).text_color(addHovered ? (t.ansi15 ?? t.foreground) : t.dim)))))
         .when(folded, el => {
           const status = groups.flatMap(group => group.rows).reduce((top, row) => urgency(top, row.status), null);
           return el.child(trailing(indicator(status, t, `machine-${id}`)));
@@ -726,12 +778,11 @@ export default class Sidebar extends View {
     const items = [{ element: heading }];
     if (folded) return items;
     if (rebuilding && !collapsed) {
-      items.push({ element: h_flex().px(8).gap(6).items_center().text_size(11.5).text_color(t.dim)
+      items.push({ element: h_flex().px(TAB_INSET).gap(6).items_center().text_size(11.5).text_color(t.dim)
         .child(div().flex_1().truncate().child(repair?.error || "Machine replaced"))
         .child(div().id(`reconnect-${id}`).text_color(t.foreground).on_click((_e, cx) => this.reconnect(machine, cx)).child(repair?.busy ? "Connecting…" : "Connect")) });
       return items;
     }
-    const rows = groups.flatMap(({ space, rows }) => space.tabs.length ? rows : [{ space }]);
     const render = (row, held = false) => {
       if (row.tab) return this.row(row, t, collapsed, rim, pillWidth, held);
       const { space } = row;
@@ -742,12 +793,67 @@ export default class Sidebar extends View {
         .child(h_flex().w(ICON_SLOT).flex_none().items_center().justify_center().child(art("folder").size(14)))
         .when(!collapsed, el => el.child(div().truncate().child(space.name)));
     };
-    if (this.drag?.moving && this.drag.machine === name) {
-      items.push({ element: this.dragList(this.drag, render, rows, t, pillWidth), slots: rows.map(row => row.tab?.id) });
-    } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
-      .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx)) }));
-    const note = loading ? "Loading…" : offline ? (machine?.state ?? "Offline").replace(/_/g, " ") : items.length === 1 ? "No open tabs" : null;
-    if (note && !collapsed) items.push({ element: div().px(8).py(3).text_size(11.5).text_color(t.dim).child(note) });
+    if (collapsed) {
+      const rows = groups.flatMap(({ space, rows }) => space.tabs.length ? rows : [{ space }]);
+      if (this.drag?.moving && this.drag.scope === name) {
+        items.push({ element: this.dragList(this.drag, render, rows, t, pillWidth), slots: rows.map(row => row.tab?.id) });
+      } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
+        .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx, name)) }));
+      return items;
+    }
+    groups.forEach(({ space, rows }, gi) => {
+      if (gi > 0) items.push({ element: div().h(8 - ITEM_GAP).flex_none() });
+      const spFolded = this.foldedSpaces.has(space.id);
+      const spId = `space-${space.id}`;
+      const spAddId = `space-add-${space.id}`;
+      const spHovered = this.hovered.has(spId);
+      const spAddHovered = spHovered && this.hovered.has(spAddId);
+      const spStatus = rows.reduce((top, row) => urgency(top, row.status), null);
+      const spAhead = rows.reduce((max, row) => Math.max(max, this.aheadOf(row)), 0);
+      const toggleSpace = (_e, cx) => {
+        spFolded ? this.foldedSpaces.delete(space.id) : this.foldedSpaces.add(space.id);
+        localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
+        cx.notify();
+      };
+      const spaceHeading = h_flex().id(spId).h(22).flex_none().px(TAB_INSET).gap(6).items_center().rounded(6)
+        .on_click(toggleSpace)
+        .on_hover((on, cx) => {
+          if (on) this.hovered.add(spId);
+          else { this.hovered.delete(spId); this.hovered.delete(spAddId); }
+          cx.notify();
+        })
+        .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: space.id } } }))
+        .child(div().flex_1().min_w(0).truncate().font_family("Geist").font_medium().text_size(11.5)
+          .text_color(t.dim).opacity(0.85)
+          .child(spFolded && rows.length ? `${space.name}  (${rows.length})` : space.name))
+        .when(spAhead > 0 && !spHovered && !spFolded, el => el.child(
+          h_flex().id(`sp-ahead-${space.id}`).gap(2).items_center().text_size(10.5).text_color(t.dim).opacity(0.8)
+            .tooltip(`${spAhead} unpushed ${spAhead === 1 ? "commit" : "commits"}`)
+            .child(svg("mods/personal-spaces/arrow-up.svg").size(10))
+            .child(String(spAhead))))
+        .when(spFolded && Boolean(spStatus) && !spHovered, el => el.child(trailing(indicator(spStatus, t, `sf-${space.id}`))))
+        .when(spHovered, el => el.child(trailing(
+          div().id(spAddId).size(18).rounded(4).flex().items_center().justify_center()
+            .on_hover((on, cx) => { on ? this.hovered.add(spAddId) : this.hovered.delete(spAddId); cx.notify(); })
+            .tooltip("New tab")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.hovered.delete(spId);
+              this.hovered.delete(spAddId);
+              cx.notify();
+              run("tab.new", { space: space.id });
+            })
+            .child(svg("mods/personal-spaces/plus.svg").size(12).text_color(spAddHovered ? (t.ansi15 ?? t.foreground) : t.dim)))));
+      items.push({ element: spaceHeading });
+      if (spFolded || !rows.length) return;
+      const scope = `space:${space.id}`;
+      if (this.drag?.moving && this.drag.scope === scope) {
+        items.push({ element: this.dragList(this.drag, render, rows, t, pillWidth), slots: rows.map(row => row.tab?.id) });
+      } else rows.forEach((row, i) => items.push({ tab: row.tab?.id, element: render(row)
+        .on_mouse_down("left", (e, cx) => this.startDrag(rows, i, e, cx, scope)) }));
+    });
+    const note = loading ? "Loading…" : offline ? (machine?.state ?? "Offline").replace(/_/g, " ") : null;
+    if (note) items.push({ element: div().px(TAB_INSET).py(3).text_size(11.5).text_color(t.dim).child(note) });
     return items;
   }
 
@@ -812,26 +918,29 @@ export default class Sidebar extends View {
       }
     }
     setAgentOrder(order);
-    const toolbar = (id, label, icon, action, iconSize = CHROME_ICON_SIZE) => {
+    const toolbar = (id, label, icon, action, iconSize = CHROME_ICON_SIZE, restOpacity = 1) => {
       const hovered = this.hovered.has(id);
+      const src = icon.includes("/") ? svg(icon) : art(icon);
       return h_flex().id(id).relative().size(TOOL_SIZE).rounded(6).items_center().justify_center()
-        .text_color(t.muted).hover(el => el.text_color(t.foreground)).tooltip(label).on_click(action)
+        .text_color(t.muted).opacity(hovered ? 1 : restOpacity).transition("opacity", { duration: hovered ? 100 : 150, easing: "ease-out" })
+        .hover(el => el.text_color(t.foreground)).tooltip(label).on_click(action)
         .on_hover((on, cx) => { on ? this.hovered.add(id) : this.hovered.delete(id); cx.notify(); })
         .child(fade(`hover-${id}`, hovered, t.foreground + "0d", hovered ? 100 : 150).rounded(6))
-        .child(art(icon).size(iconSize));
+        .child(src.size(iconSize));
     };
     return v_flex().id("sidebar-lists").size_full().min_h(0).bg(t.chrome).text_size(13)
+      .on_hover((on, cx) => { if (!on && this.hovered.size) { this.hovered.clear(); cx.notify(); } })
       .child(h_flex().px(collapsed ? 4 : 10).py(7).gap(2).items_center().flex_none()
         .when(collapsed, el => el.flex_col().justify_center())
         .when(!collapsed, el => el.pt(11)
-          .pl(LIST_INSET + TAB_INSET + (ICON_SLOT - TOOL_SIZE) / 2)
+          .pl(LIST_INSET + TAB_INSET - 6)
           .pr(LIST_INSET + TAB_INSET + (STATUS_SLOT - TOOL_SIZE) / 2))
         .child(toolbar("sidebar-toggle-width", collapsed ? "Expand sidebar" : "Collapse sidebar", "sidebar", () => {
           if (!collapsed) setShared("sidebar.width", width);
           run("layout.resize", { id: "sidebar", px: collapsed ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
         }))
         .when(!collapsed, el => el.child(div().flex_1()))
-        .child(toolbar("sidebar-new", "New tab, space or worktree", "plus", addMenu, 15)))
+        .child(toolbar("sidebar-new", "New tab, space, worktree or host", "mods/personal-spaces/plus.svg", () => addMenu(), 16)))
       .child(v_flex().id("sidebar-scroll").flex_1().min_h(0).px(collapsed ? 3 : LIST_INSET).pb(8).gap(ITEM_GAP)
         .overflow_y_scrollbar().track_scroll(this.scroll)
         .on_window_mouse_move((e, cx) => this.trackDrag(e, cx))
