@@ -87,6 +87,7 @@
     "ctrl-alt-p": "personal-spaces.agent-prev"
   },
   "terminal": {
+    "ctrl-[": "send:\u001b",
     "ctrl-backspace": "send:\u0017",
     "ctrl-left": "send:\u001bb",
     "ctrl-right": "send:\u001bf",
